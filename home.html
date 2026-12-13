@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PhotoCull</title>
+<style>
+  :root { --bg:#141414; --panel:#1d1d1d; --line:#2c2c2c; --text:#ececec; --muted:#9a9a9a;
+          --keep:#4cc38a; --warn:#f0c05a; --bad:#e5675f; --blue:#6aa8ff; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+         font:15px/1.5 -apple-system, "Segoe UI", system-ui, sans-serif; }
+  .wrap { max-width:620px; margin:48px auto; padding:0 20px; }
+  .top { display:flex; align-items:center; gap:12px; margin-bottom:22px; }
+  .top img { width:44px; height:44px; }
+  .top h1 { font-size:22px; font-weight:600; margin:0; }
+  .pill { margin-left:auto; font-size:12px; padding:4px 10px; border-radius:999px; background:#262626; color:var(--muted); }
+  .pill.ok { background:rgba(76,195,138,.15); color:var(--keep); }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:20px; margin-bottom:14px; }
+  .stats { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; margin-bottom:16px; }
+  .stat { background:#242424; border-radius:8px; padding:10px 12px; }
+  .stat .l { font-size:12px; color:var(--muted); }
+  .stat .v { font-size:22px; font-weight:600; }
+  .btn { width:100%; height:44px; border:0; border-radius:10px; background:var(--keep); color:#0d2a1c;
+         font:inherit; font-weight:600; cursor:pointer; }
+  .btn:hover { filter:brightness(1.08); }
+  .btn:disabled { background:#2e2e2e; color:var(--muted); cursor:default; filter:none; }
+  .btn.ghost { background:none; color:var(--text); border:1px solid var(--line); font-weight:500; }
+  .btn.small { width:auto; height:32px; padding:0 14px; font-size:13px; }
+  .row { display:flex; gap:10px; align-items:center; }
+  .muted { color:var(--muted); font-size:13px; }
+  .link { background:none; border:0; color:var(--muted); font:inherit; font-size:13px; cursor:pointer; padding:0; text-decoration:underline; }
+  .dates { display:flex; gap:10px; margin-top:12px; align-items:center; }
+  .dates input { background:#242424; border:1px solid var(--line); color:var(--text); border-radius:8px; padding:6px 8px; font:inherit; color-scheme:dark; }
+  .steps { margin:4px 0 0; padding:0; list-style:none; }
+  .steps li { display:flex; align-items:center; gap:10px; padding:7px 0; }
+  .steps .ic { width:22px; height:22px; border-radius:50%; display:grid; place-items:center; font-size:12px; flex:none;
+               border:2px solid #3a3a3a; color:transparent; }
+  .steps li.done .ic { background:var(--keep); border-color:var(--keep); color:#0d2a1c; }
+  .steps li.now .ic { border-color:var(--blue); border-top-color:transparent; animation:spin 1s linear infinite; }
+  .steps li.todo { color:var(--muted); }
+  .steps .n { margin-left:auto; color:var(--muted); font-size:13px; font-variant-numeric:tabular-nums; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  .bar { height:6px; background:#2a2a2a; border-radius:3px; overflow:hidden; margin:2px 0 4px 32px; }
+  .bar div { height:100%; background:var(--blue); border-radius:3px; transition:width .4s; }
+  .msg { border-radius:8px; padding:10px 12px; font-size:14px; margin-top:12px; }
+  .msg.warn { background:rgba(240,192,90,.12); color:var(--warn); }
+  .msg.bad { background:rgba(229,103,95,.12); color:#ffb4ae; }
+  .msg.good { background:rgba(76,195,138,.12); color:var(--keep); }
+  .plan .line { display:flex; justify-content:space-between; font-size:13px; color:var(--muted); }
+  .plan .b { height:5px; background:#2a2a2a; border-radius:3px; margin:4px 0 10px; overflow:hidden; }
+  .plan .b div { height:100%; background:#8a8a8a; }
+  .plan .b div.hi { background:var(--warn); }
+  .runs .r { display:flex; align-items:center; gap:10px; padding:8px 0; border-top:1px solid var(--line); font-size:14px; }
+  .runs .r:first-of-type { border-top:0; }
+  .runs .r .name { flex:1; }
+  h2 { font-size:13px; font-weight:600; color:var(--muted); margin:0 0 10px; letter-spacing:.02em; }
+  .hidden { display:none !important; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <img src="/api/icon" alt="" onerror="this.remove()">
+    <h1>PhotoCull</h1>
+    <span class="pill" id="cardPill">Looking for the SD card…</span>
+  </div>
+
+  <!-- Ready to start -->
+  <div class="card hidden" id="startCard">
+    <div class="stats">
+      <div class="stat"><div class="l" id="lPhotos">Photos on the card</div><div class="v" id="sPhotos">–</div></div>
+      <div class="stat"><div class="l" id="lDays">Days</div><div class="v" id="sDays">–</div></div>
+      <div class="stat"><div class="l">5-hour limit, about</div><div class="v" id="sCost">–</div></div>
+    </div>
+    <button class="btn" id="startBtn">Start culling</button>
+    <div class="row" style="margin-top:10px; justify-content:space-between;">
+      <span class="muted" id="startNote"></span>
+      <button class="link" id="someDays">Only some days</button>
+    </div>
+    <div class="dates hidden" id="dates">
+      <span class="muted">From</span><input type="date" id="dFrom">
+      <span class="muted">to</span><input type="date" id="dTo">
+    </div>
+    <div class="msg warn hidden" id="limitWarn"></div>
+  </div>
+
+  <!-- Continue an unfinished run -->
+  <div class="card hidden" id="contCard">
+    <div style="margin-bottom:12px;"><b id="contName"></b> <span class="muted">was not finished. The photos are already copied.</span></div>
+    <button class="btn" id="contBtn">Continue</button>
+  </div>
+
+  <!-- No card -->
+  <div class="card hidden" id="noCard">
+    <div style="font-size:17px; font-weight:600; margin-bottom:4px;">Insert the SD card</div>
+    <div class="muted" id="noCardMsg">It appears here by itself in a few seconds.</div>
+  </div>
+
+  <!-- Running / finished -->
+  <div class="card hidden" id="jobCard">
+    <div class="row" style="margin-bottom:6px;">
+      <b id="jobTitle">Culling</b>
+      <span class="muted" id="jobRun" style="margin-left:6px;"></span>
+      <button class="btn ghost small" id="stopBtn" style="margin-left:auto;">Stop</button>
+    </div>
+    <ul class="steps" id="steps"></ul>
+    <div class="msg hidden" id="jobMsg"></div>
+    <div class="row" style="margin-top:14px; gap:10px;">
+      <button class="btn hidden" id="reviewBtn">Review the picks</button>
+      <button class="btn hidden" id="againBtn">Continue</button>
+      <button class="btn ghost hidden" id="closeJob" style="width:auto; padding:0 18px;">Back</button>
+    </div>
+  </div>
+
+  <div class="card plan">
+    <h2>YOUR CHATGPT PLAN</h2>
+    <div class="line"><span>5-hour limit</span><span id="p5">–</span></div>
+    <div class="b"><div id="b5" style="width:0"></div></div>
+    <div class="line"><span>Weekly limit</span><span id="pw">–</span></div>
+    <div class="b" style="margin-bottom:2px;"><div id="bw" style="width:0"></div></div>
+  </div>
+
+  <div class="card runs hidden" id="runsCard">
+    <h2>IN YOUR LIBRARY</h2>
+    <div id="runs"></div>
+    <div class="muted" style="margin-top:10px;">Upload the Keepers, then delete the run folder and format the card in the camera.</div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const PER_PHOTO_5H = 0.08, PER_PHOTO_WEEK = 0.007;     // measured on real runs, strong model
+let state = null, dismissed = false;
+
+async function post(url, body) {
+  const r = await fetch(url, { method: "POST", body: JSON.stringify(body || {}) });
+  return r.json();
+}
+function fmtReset(v) {
+  if (!v) return "";
+  const d = new Date(typeof v === "number" ? v * 1000 : v);
+  if (isNaN(d)) return "";
+  return " · resets " + d.toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" });
+}
+function show(id, on) { $(id).classList.toggle("hidden", !on); }
+
+function render() {
+  const s = state, job = s.job || {}, card = s.card || {};
+  const open = (s.runs || []).filter(r => !r.finished);
+  const active = job.running || (!dismissed && ["paused", "failed", "done", "stopped"].includes(job.status));
+
+  $("cardPill").textContent = card.found ? `SD card: ${card.photos} photos` : "No SD card";
+  $("cardPill").classList.toggle("ok", !!card.found);
+
+  show("jobCard", active);
+  show("contCard", !active && open.length > 0);
+  show("startCard", !active && open.length === 0 && card.found);
+  show("noCard", !active && open.length === 0 && !card.found);
+  if (card.message) $("noCardMsg").textContent = card.message;
+
+  if (open.length) $("contName").textContent = open[open.length - 1].name;
+
+  if (card.found) {
+    if (!$("dFrom").value) { $("dFrom").value = card.first || ""; $("dTo").value = card.last || ""; }
+    const sel = selection(card), some = !$("dates").classList.contains("hidden");
+    const n = sel.photos;
+    $("lPhotos").textContent = some ? "Photos in these days" : "Photos on the card";
+    $("lDays").textContent = some ? "Days with photos" : "Days";
+    $("sPhotos").textContent = n;
+    $("sDays").textContent = sel.days;
+    $("startBtn").textContent = n ? (some ? `Start culling ${n} photos` : "Start culling") : "No photos in these days";
+    $("startBtn").disabled = !n;
+    const cost = n ? Math.max(1, Math.round(n * PER_PHOTO_5H)) : 0;
+    $("sCost").textContent = "+" + cost + "%";
+    const mins = Math.max(2, Math.round(n / 40));
+    $("startNote").textContent = n ? `About ${mins} minutes. You can review the picks when it's done.` : "";
+    const used = s.plan && s.plan.five_hour != null ? s.plan.five_hour : null;
+    const over = used != null && used + cost > 100;
+    show("limitWarn", over);
+    if (over) $("limitWarn").textContent = "This is more than you have left in this 5-hour window. It will pause at the limit, and you continue here after the reset. Nothing is lost.";
+  }
+
+  if (active) renderJob(job);
+
+
+  const p = s.plan || {};
+  $("p5").textContent = p.five_hour != null ? Math.round(p.five_hour) + "% used" + fmtReset(p.five_hour_resets) : "not available yet";
+  $("pw").textContent = p.weekly != null ? Math.round(p.weekly) + "% used" + fmtReset(p.weekly_resets) : "not available yet";
+  $("b5").style.width = (p.five_hour || 0) + "%"; $("b5").classList.toggle("hi", (p.five_hour || 0) >= 80);
+  $("bw").style.width = (p.weekly || 0) + "%"; $("bw").classList.toggle("hi", (p.weekly || 0) >= 80);
+
+  const done = (s.runs || []).filter(r => r.finished);
+  show("runsCard", done.length > 0);
+  $("runs").innerHTML = "";
+  done.slice().reverse().forEach(r => {
+    const row = document.createElement("div"); row.className = "r";
+    const name = document.createElement("span"); name.className = "name";
+    name.textContent = r.name;
+    const info = document.createElement("span"); info.className = "muted";
+    info.textContent = `${r.keepers} of ${r.photos} kept` + (r.reviewed ? " · reviewed" : "");
+    const b = document.createElement("button"); b.className = "btn ghost small"; b.textContent = "Review";
+    b.onclick = () => openReview(r.name);
+    row.append(name, info, b); $("runs").append(row);
+  });
+}
+
+function selection(card) {                    // exact counts per day, from the card
+  if ($("dates").classList.contains("hidden")) return { photos: card.photos, days: card.days };
+  const a = $("dFrom").value, b = $("dTo").value || a;
+  let photos = 0, days = 0;
+  Object.entries(card.per_day || {}).forEach(([d, k]) => { if ((!a || d >= a) && (!b || d <= b)) { photos += k; days += 1; } });
+  return { photos, days };
+}
+
+function renderJob(job) {
+  const st = job.steps || {}, now = job.step;
+  const rows = [
+    ["copy", "Copy and verify the photos"],
+    ["previews", "Previews and grouping"],
+    ["ai", "AI picks"],
+    ["review", "Ready to review"],
+  ];
+  const order = rows.map(r => r[0]);
+  const at = job.status === "done" ? 4 : Math.max(0, order.indexOf(now === "groups" ? "previews" : now));
+  $("steps").innerHTML = "";
+  rows.forEach(([key, label], i) => {
+    const li = document.createElement("li");
+    const cls = i < at || job.status === "done" ? "done" : (i === at && job.running ? "now" : "todo");
+    li.className = cls;
+    const ic = document.createElement("span"); ic.className = "ic"; ic.textContent = "✓";
+    const t = document.createElement("span"); t.textContent = label;
+    const n = document.createElement("span"); n.className = "n";
+    if (st[key]) n.textContent = key === "ai" ? `${st[key][0]} / ${st[key][1]} batches` : `${st[key][0]} / ${st[key][1]}`;
+    if (key === "review" && job.status === "done") n.textContent = `${job.keepers} keepers`;
+    li.append(ic, t, n); $("steps").append(li);
+    if (key === "ai" && st.ai && cls === "now") {
+      const bar = document.createElement("div"); bar.className = "bar";
+      const f = document.createElement("div"); f.style.width = Math.round(100 * st.ai[0] / Math.max(1, st.ai[1])) + "%";
+      bar.append(f); $("steps").append(bar);
+    }
+  });
+  $("jobRun").textContent = job.run || "";
+  $("jobTitle").textContent = { done: "Done", paused: "Paused", failed: "Stopped", stopped: "Stopped" }[job.status] || "Culling";
+  show("stopBtn", job.running);
+  const m = $("jobMsg");
+  m.className = "msg " + ({ done: "good", paused: "warn", failed: "bad", stopped: "warn" }[job.status] || "");
+  m.textContent = job.status === "done" ? `${job.keepers} keepers, ${job.not_kept} not kept, ${job.unusable} unusable.` : (job.message || "");
+  show("jobMsg", !job.running && !!m.textContent);
+  show("reviewBtn", job.status === "done");
+  show("againBtn", !job.running && ["paused", "stopped", "failed"].includes(job.status));
+  show("closeJob", !job.running);
+}
+
+async function openReview(name) {
+  await post("/api/select", { run: name });
+  location.href = "/review";
+}
+
+$("startBtn").onclick = async () => {
+  const body = {};
+  if (!$("dates").classList.contains("hidden")) { body.from = $("dFrom").value; body.to = $("dTo").value; }
+  dismissed = false; await post("/api/start", body); refresh();
+};
+$("contBtn").onclick = $("againBtn").onclick = async () => { dismissed = false; await post("/api/start", {}); refresh(); };
+$("stopBtn").onclick = async () => { await post("/api/stop"); refresh(); };
+$("reviewBtn").onclick = () => openReview(state.job.run);
+$("closeJob").onclick = () => { dismissed = true; render(); };
+$("someDays").onclick = () => {
+  const opening = $("dates").classList.contains("hidden");
+  $("dates").classList.toggle("hidden");
+  $("someDays").textContent = opening ? "Whole card" : "Only some days";
+  if (opening && state && state.card && state.card.last) { $("dFrom").value = state.card.last; $("dTo").value = state.card.last; }
+  render();
+};
+$("dFrom").onchange = () => { if (!$("dTo").value || $("dTo").value < $("dFrom").value) $("dTo").value = $("dFrom").value; render(); };
+$("dTo").onchange = render;
+
+async function refresh() {
+  try { state = await (await fetch("/api/home")).json(); render(); } catch (e) {}
+}
+refresh(); setInterval(refresh, 2000);
+</script>
+</body>
+</html>

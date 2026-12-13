@@ -1,0 +1,23 @@
+#!/bin/bash
+# PhotoCull.app: opens the PhotoCull start page in your browser.
+APP="$(cd "$(dirname "$0")/../.." && pwd)"
+DIR="$(dirname "$APP")"
+[ -f "$DIR/cull.py" ] || DIR="$HOME/Pictures/PhotoCull"
+cd "$DIR" || exit 1
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$HOME/.npm-global/bin:$PATH"
+# First time on this Mac: the setup (Python, Codex, sign-in) runs in Terminal once.
+if [ ! -x .venv/bin/python ] || [ ! -f .signed_in ]; then
+  open -a Terminal "$DIR/Cull photos.command"
+  exit 0
+fi
+# Already running: just show it. Otherwise start it in the background (it quits by itself when unused).
+PING="$(curl -s --max-time 1 http://127.0.0.1:8770/api/ping)"
+if echo "$PING" | grep -q photocull && ! echo "$PING" | grep -q '"v"'; then
+  pkill -f "cull.py home"; sleep 1; PING=""          # an old version without self-update: replace it
+fi
+if echo "$PING" | grep -q photocull; then
+  open "http://127.0.0.1:8770/"
+else
+  nohup .venv/bin/python cull.py home > "$DIR/_home.log" 2>&1 &
+  disown
+fi

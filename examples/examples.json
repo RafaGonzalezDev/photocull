@@ -1,0 +1,298 @@
+{
+  "examples": [
+    {
+      "run": "2026-04-02",
+      "group": "G015",
+      "title": "Example 2026-04-02 G015: Soren kept A, B, C, D, E, H, I + 1 of F/G",
+      "sheet": "2026-04-02_G015.jpg",
+      "kept": [
+        "A",
+        "B",
+        "C",
+        "D",
+        "E",
+        "H",
+        "I"
+      ],
+      "either": [
+        [
+          [
+            "F",
+            "G"
+          ],
+          1
+        ]
+      ],
+      "files": [
+        "DSCF0190.JPG",
+        "DSCF0191.JPG",
+        "DSCF0192.JPG",
+        "DSCF0193.JPG",
+        "DSCF0194.JPG",
+        "DSCF0195.JPG",
+        "DSCF0196.JPG",
+        "DSCF0197.JPG",
+        "DSCF0198.JPG"
+      ],
+      "note": ""
+    },
+    {
+      "run": "2026-04-02",
+      "group": "G003",
+      "title": "Example 2026-04-02 G003: Soren kept A",
+      "sheet": "2026-04-02_G003.jpg",
+      "kept": [
+        "A"
+      ],
+      "either": [],
+      "files": [
+        "DSCF0120.JPG",
+        "DSCF0121.JPG",
+        "DSCF0122.JPG"
+      ],
+      "note": ""
+    },
+    {
+      "run": "2026-04-02",
+      "group": "G010",
+      "title": "Example 2026-04-02 G010: Soren kept A, F, I, L",
+      "sheet": "2026-04-02_G010.jpg",
+      "kept": [
+        "A",
+        "F",
+        "I",
+        "L"
+      ],
+      "either": [],
+      "files": [
+        "DSCF0151.JPG",
+        "DSCF0152.JPG",
+        "DSCF0153.JPG",
+        "DSCF0154.JPG",
+        "DSCF0155.JPG",
+        "DSCF0156.JPG",
+        "DSCF0158.JPG",
+        "DSCF0159.JPG",
+        "DSCF0160.JPG",
+        "DSCF0161.JPG",
+        "DSCF0162.JPG",
+        "DSCF0163.JPG"
+      ],
+      "note": ""
+    },
+    {
+      "run": "2026-04-02",
+      "group": "G009",
+      "title": "Example 2026-04-02 G009: Soren kept B, E",
+      "sheet": "2026-04-02_G009.jpg",
+      "kept": [
+        "B",
+        "E"
+      ],
+      "either": [],
+      "files": [
+        "DSCF0142.JPG",
+        "DSCF0143.JPG",
+        "DSCF0144.JPG",
+        "DSCF0145.JPG",
+        "DSCF0146.JPG",
+        "DSCF0147.JPG",
+        "DSCF0148.JPG",
+        "DSCF0149.JPG",
+        "DSCF0150.JPG"
+      ],
+      "note": ""
+    },
+    {
+      "run": "2026-04-02",
+      "group": "G016",
+      "title": "Example 2026-04-02 G016: Soren kept C, E",
+      "sheet": "2026-04-02_G016.jpg",
+      "kept": [
+        "C",
+        "E"
+      ],
+      "either": [],
+      "files": [
+        "DSCF0199.JPG",
+        "DSCF0200.JPG",
+        "DSCF0201.JPG",
+        "DSCF0202.JPG",
+        "DSCF0203.JPG",
+        "DSCF0204.JPG",
+        "DSCF0205.JPG"
+      ],
+      "note": ""
+    },
+    {
+      "run": "2026-04-02",
+      "group": "G013",
+      "title": "Example 2026-04-02 G013: Soren kept F, J, K",
+      "sheet": "2026-04-02_G013.jpg",
+      "kept": [
+        "F",
+        "J",
+        "K"
+      ],
+      "either": [],
+      "files": [
+        "DSCF0176.JPG",
+        "DSCF0177.JPG",
+        "DSCF0178.JPG",
+        "DSCF0179.JPG",
+        "DSCF0180.JPG",
+        "DSCF0181.JPG",
+        "DSCF0182.JPG",
+        "DSCF0183.JPG",
+        "DSCF0184.JPG",
+        "DSCF0185.JPG",
+        "DSCF0186.JPG",
+        "DSCF0187.JPG"
+      ],
+      "note": ""
+    },
+    {
+      "run": "2026-04-02",
+      "group": "G002",
+      "title": "Example 2026-04-02 G002: Soren kept A, E, F, G",
+      "sheet": "2026-04-02_G002.jpg",
+      "kept": [
+        "A",
+        "E",
+        "F",
+        "G"
+      ],
+      "either": [],
+      "files": [
+        "DSCF0113.JPG",
+        "DSCF0114.JPG",
+        "DSCF0115.JPG",
+        "DSCF0116.JPG",
+        "DSCF0117.JPG",
+        "DSCF0118.JPG",
+        "DSCF0119.JPG"
+      ],
+      "note": ""
+    },
+    {
+      "run": "2026-04-02",
+      "group": "G027",
+      "title": "Example 2026-04-02 G027: Soren kept A",
+      "sheet": "2026-04-02_G027.jpg",
+      "kept": [
+        "A"
+      ],
+      "either": [],
+      "files": [
+        "DSCF0244.JPG",
+        "DSCF0245.JPG",
+        "DSCF0247.JPG",
+        "DSCF0248.JPG",
+        "DSCF0246.JPG",
+        "DSCF0249.JPG",
+        "DSCF0250.JPG"
+      ],
+      "note": ""
+    },
+    {
+      "run": "2026-03-12",
+      "group": "G011",
+      "title": "Example 2026-03-12 G011: Soren kept B",
+      "sheet": "2026-03-12_G011.jpg",
+      "kept": [
+        "B"
+      ],
+      "either": [],
+      "files": [
+        "DSCF8833.JPG",
+        "DSCF8834.JPG",
+        "DSCF8835.JPG"
+      ],
+      "note": "A bit awkward, B is the best composition and image overall from this burst, C close call but i removed it just to keep it conscise, but it could also be kept."
+    },
+    {
+      "run": "2026-03-12",
+      "group": "G013",
+      "title": "Example 2026-03-12 G013: Soren kept A, C, F",
+      "sheet": "2026-03-12_G013.jpg",
+      "kept": [
+        "A",
+        "C",
+        "F"
+      ],
+      "either": [],
+      "files": [
+        "DSCF8840.JPG",
+        "DSCF8841.JPG",
+        "DSCF8842.JPG",
+        "DSCF8843.JPG",
+        "DSCF8844.JPG",
+        "DSCF8845.JPG"
+      ],
+      "note": "B and C are similar but both were dropped, which i think is a mistake because C captures the shot of the subject perfectly. I tihnk they were dropped because they have the same background as A, but B and C contain some extra room details which is why i think they are worth keeping one of. D, E, F are similar and my personal pick is F, because of nice facial expression/laugh."
+    },
+    {
+      "run": "2026-03-12",
+      "group": "G017",
+      "title": "Example 2026-03-12 G017: Soren kept B",
+      "sheet": "2026-03-12_G017.jpg",
+      "kept": [
+        "B"
+      ],
+      "either": [],
+      "files": [
+        "DSCF8859.JPG",
+        "DSCF8860.JPG"
+      ],
+      "note": "B has more flattering facial expression."
+    },
+    {
+      "run": "2026-03-12",
+      "group": "G033",
+      "title": "Example 2026-03-12 G033: Soren kept B",
+      "sheet": "2026-03-12_G033.jpg",
+      "kept": [
+        "B"
+      ],
+      "either": [],
+      "files": [
+        "DSCF8919.JPG",
+        "DSCF8920.JPG"
+      ],
+      "note": "image was more captivating in B, so i swapped A for it"
+    },
+    {
+      "run": "2026-03-30_to_2026-04-14",
+      "group": "G047",
+      "title": "Example 2026-03-30_to_2026-04-14 G047: Soren kept A",
+      "sheet": "2026-03-30_to_2026-04-14_G047.jpg",
+      "kept": [
+        "A"
+      ],
+      "either": [],
+      "files": [
+        "DSCF0232.JPG",
+        "DSCF0233.JPG"
+      ],
+      "note": "A and B too similar to keep both and A contains more of the scene so it won"
+    },
+    {
+      "run": "2026-03-30_to_2026-04-14",
+      "group": "G062",
+      "title": "Example 2026-03-30_to_2026-04-14 G062: Soren kept A, D",
+      "sheet": "2026-03-30_to_2026-04-14_G062.jpg",
+      "kept": [
+        "A",
+        "D"
+      ],
+      "either": [],
+      "files": [
+        "DSCF0292.JPG",
+        "DSCF0293.JPG",
+        "DSCF0294.JPG",
+        "DSCF0295.JPG"
+      ],
+      "note": "Good picture but unfortunately very tilted so i wouldnt keep it or bother fixing it, because D captures the essense"
+    }
+  ]
+}

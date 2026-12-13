@@ -1,0 +1,1645 @@
+#!/usr/bin/env python3
+"""PhotoCull: first-pass culling for Fujifilm X100V photos.
+
+Commands (run from the PhotoCull folder):
+  python cull.py go [card] [--from YYYY-MM-DD] [--to YYYY-MM-DD]
+      The whole flow: copy the photos off the card, drop bad frames, group
+      bursts, let the AI pick the best of each burst, and write the folders
+      Keepers / Not kept / Unusable. Without a path it finds the SD card itself.
+  python cull.py review [<run>]
+      Optional: browse the result and swap picks; saving re-sorts the folders.
+  python cull.py prepare | judge | merge | status   (the individual steps)
+
+<run> is the run folder name or "latest". Nothing on the card is ever changed.
+"""
+import argparse
+import concurrent.futures as cf
+import datetime as dt
+import hashlib
+import http.server
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import webbrowser
+from pathlib import Path
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+ROOT = Path(__file__).resolve().parent
+CONFIG = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+LIBRARY = (ROOT / CONFIG.get("library_dir", "Library")).resolve()
+PHOTO_EXT = {".jpg", ".jpeg"}
+SIDECAR_EXT = {".raf"}
+LABELS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+HOME_PORT = 8770
+
+
+# ---------------------------------------------------------------- helpers
+def W(run):
+    """Working files of a run live in a _work subfolder, out of the way."""
+    return Path(run) / "_work"
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+PROGRESS = ROOT / "_progress.json"   # the start page reads this to show what the flow is doing
+
+
+def progress(steps=None, **kw):
+    """Record what the flow is doing, for the start page. Cheap; never fails the run."""
+    try:
+        d = load_json(PROGRESS, {})
+        if steps:
+            d.setdefault("steps", {}).update(steps)
+        d.update(kw, updated=dt.datetime.now().isoformat(timespec="seconds"))
+        save_json(PROGRESS, d)
+    except Exception:
+        pass
+
+
+def load_json(path, default):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return default
+
+
+def save_json(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def capture_time(path):
+    """EXIF DateTimeOriginal, falling back to file modification time."""
+    try:
+        with Image.open(path) as im:
+            exif = im.getexif()
+            raw = exif.get_ifd(0x8769).get(36867) or exif.get(306)
+        if raw:
+            return dt.datetime.strptime(raw.strip(), "%Y:%m:%d %H:%M:%S")
+    except Exception:
+        pass
+    return dt.datetime.fromtimestamp(Path(path).stat().st_mtime)
+
+
+def quick_id(path, when):
+    """Identity that survives file-number rollover: time + size + head hash."""
+    h = hashlib.sha1()
+    with open(path, "rb") as f:
+        h.update(f.read(1 << 20))
+    return f"{when:%Y%m%d%H%M%S}-{Path(path).stat().st_size}-{h.hexdigest()[:16]}"
+
+
+def copy_verified(src, dst):
+    """Copy src to dst and confirm both hashes match. Returns sha256."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    hs = hashlib.sha256()
+    with open(src, "rb") as fi, open(dst, "wb") as fo:
+        for chunk in iter(lambda: fi.read(1 << 22), b""):
+            hs.update(chunk)
+            fo.write(chunk)
+    shutil.copystat(src, dst)
+    hd = hashlib.sha256()
+    with open(dst, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 22), b""):
+            hd.update(chunk)
+    if hs.hexdigest() != hd.hexdigest():
+        raise IOError(f"Copy verification failed for {src}")
+    return hs.hexdigest()
+
+
+def migrate_layout(run):
+    """Runs made by an older version kept working files next to Keepers: tuck them away."""
+    for old, new in (("Maybe", "Not kept"), ("Rejects", "Unusable")):
+        if (Path(run) / old).exists() and not (Path(run) / new).exists():
+            (Path(run) / old).replace(Path(run) / new)
+    if (Path(run) / "state.json").exists() and not (W(run) / "state.json").exists():
+        W(run).mkdir(exist_ok=True)
+        for w in ("state.json", "originals", "previews", "sheets", "batches", "picks",
+                  "results.csv", "review_draft.json"):
+            if (Path(run) / w).exists():
+                (Path(run) / w).replace(W(run) / w)
+
+
+def resolve_run(name):
+    for old in LIBRARY.glob("*/state.json"):
+        migrate_layout(old.parent)
+    if name in (None, "latest"):
+        runs = sorted((p for p in LIBRARY.glob("*") if (p / "_work" / "state.json").exists()),
+                      key=lambda p: p.stat().st_mtime)
+        if not runs:
+            sys.exit("No runs yet. Start with: python cull.py prepare <card>")
+        return runs[-1]
+    p = Path(name)
+    run = p if p.is_absolute() else LIBRARY / name
+    migrate_layout(run)
+    if not (W(run) / "state.json").exists():
+        sys.exit(f"Run not found: {run}")
+    return run
+
+
+# ---------------------------------------------------------- image analysis
+def analyse(args):
+    """Make a preview and compute sharpness / exposure / similarity hash."""
+    src, preview_path = args
+    with Image.open(src) as im:
+        im.draft("RGB", (1500, 1000))           # fast JPEG downscale on decode
+        im = ImageOps.exif_transpose(im.convert("RGB"))
+        im.thumbnail((1600, 1600))
+        im.save(preview_path, "JPEG", quality=85)
+        gray = np.asarray(im.convert("L"), dtype=np.float32)
+
+    # Sharpness: variance of the Laplacian per tile; the sharpest tile is the
+    # subject (works with a blurred background), the median says how much of
+    # the frame is sharp.
+    lap = (gray[1:-1, 2:] + gray[1:-1, :-2] + gray[2:, 1:-1] + gray[:-2, 1:-1]
+           - 4 * gray[1:-1, 1:-1])
+    h, w = lap.shape
+    rows, cols = 4, 6
+    tiles = [lap[r * h // rows:(r + 1) * h // rows, c * w // cols:(c + 1) * w // cols].var()
+             for r in range(rows) for c in range(cols)]
+    sharp_peak = float(np.percentile(tiles, 95))
+    sharp_median = float(np.median(tiles))
+
+    mean = float(gray.mean())
+    dark = float((gray < 8).mean())
+    bright = float((gray > 250).mean())
+
+    # 16x16 difference hash for "same scene" detection.
+    small = np.asarray(Image.fromarray(gray.astype(np.uint8)).resize((17, 16), Image.BILINEAR),
+                       dtype=np.int16)
+    dhash = (small[:, 1:] > small[:, :-1]).flatten()
+    return {
+        "sharp_peak": round(sharp_peak, 1),
+        "sharp_median": round(sharp_median, 1),
+        "mean": round(mean, 1),
+        "dark": round(dark, 3),
+        "bright": round(bright, 3),
+        "dhash": "".join("1" if b else "0" for b in dhash),
+    }
+
+
+def hamming(a, b):
+    return sum(x != y for x, y in zip(a, b))
+
+
+def technical_verdict(p, group_best_peak):
+    """Pass 1. Returns (status, reason). status: ok | reject | check."""
+    t = CONFIG["thresholds"]
+    if p["dark"] > t["black_frame"] or p["mean"] < t["too_dark_mean"]:
+        return "reject", "Almost black (lens cap, pocket or accidental shot)"
+    if p["bright"] > t["blown_frame"]:
+        return "reject", "Almost completely blown out"
+    if p["sharp_peak"] < t["blur_reject"]:
+        return "reject", "Out of focus or motion blur everywhere in the frame"
+    if group_best_peak and p["sharp_peak"] < t["blur_vs_best"] * group_best_peak:
+        return "check", "Much softer than the sharpest frame of the same scene"
+    if p["sharp_peak"] < t["blur_check"]:
+        return "check", "Possibly soft; needs a look"
+    return "ok", ""
+
+
+# ------------------------------------------------------------- grouping
+def split_large(group, limit):
+    """Split an over-long chain at its biggest time gaps."""
+    if len(group) <= limit:
+        return [group]
+    times = [dt.datetime.fromisoformat(p["time"]) for p in group]
+    gaps = [(times[k + 1] - times[k]).total_seconds() for k in range(len(group) - 1)]
+    cut = max(range(len(gaps)), key=lambda k: gaps[k]) + 1
+    return split_large(group[:cut], limit) + split_large(group[cut:], limit)
+
+
+def build_groups(recs):
+    """Photos taken within max_gap_seconds of each other are compared together (bursts).
+    A photo with no other photo that close is a standalone shot, checked on its own."""
+    g = CONFIG["grouping"]
+    recs = sorted(recs, key=lambda r: r["time"])
+    chains, cur = [], []
+    for r in recs:
+        if cur and (dt.datetime.fromisoformat(r["time"]) -
+                    dt.datetime.fromisoformat(cur[-1]["time"])).total_seconds() > g["max_gap_seconds"]:
+            chains.append(cur)
+            cur = []
+        cur.append(r)
+    if cur:
+        chains.append(cur)
+    groups = [part for c in chains for part in split_large(c, g["max_group_size"])]
+
+    state_groups, standalone = [], []
+    for members in groups:
+        if len(members) == 1:
+            standalone.append(members[0])
+            continue
+        gid = f"G{len(state_groups) + 1:03d}"
+        best = max(m["sharp_peak"] for m in members)
+        for li, m in enumerate(members):
+            m["group"], m["label"] = gid, LABELS[li] if li < len(LABELS) else f"Z{li}"
+            m["pass1"], m["pass1_reason"] = technical_verdict(m, best)
+            m.pop("dhash", None)
+            m.pop("final", None)
+        state_groups.append({"id": gid, "kind": "burst", "photos": members,
+                             "decision": None, "sheet": f"sheets/{gid}.jpg"})
+
+    # Standalone shots (no other photo within the time window) are not compared with
+    # anything; the AI only checks each one is not a failed or accidental shot.
+    per = g.get("standalone_per_sheet", 12)
+    for k in range(0, len(standalone), per):
+        sid = f"S{k // per + 1:03d}"
+        members = standalone[k:k + per]
+        for li, m in enumerate(members):
+            m["group"], m["label"] = sid, LABELS[li]
+            m["pass1"], m["pass1_reason"] = technical_verdict(m, None)
+            m.pop("dhash", None)
+            m.pop("final", None)
+        state_groups.append({"id": sid, "kind": "standalone", "photos": members,
+                             "decision": None, "sheet": f"sheets/{sid}.jpg"})
+    return state_groups
+
+
+# ----------------------------------------------------------- contact sheet
+def _sheet_job(args):
+    contact_sheet(*args)
+
+
+SHEET_TITLES = {"burst": "Group {id}: pick the best photo(s)",
+                "standalone": "Group {id}: standalone photos, not related to each other"}
+
+
+def hd_sheet(sg):
+    return sg["sheet"].replace("sheets/", "sheets_hd/")
+
+
+def make_sheets(run, groups, size="small"):
+    """Draw the contact sheets for the AI in parallel."""
+    (W(run) / ("sheets_hd" if size == "hd" else "sheets")).mkdir(exist_ok=True)
+    jobs = [(sg["id"], [dict(p, preview_abs=W(run) / p["preview"]) for p in sg["photos"]],
+             W(run) / (hd_sheet(sg) if size == "hd" else sg["sheet"]),
+             SHEET_TITLES[sg.get("kind", "burst")].format(id=sg["id"]), size)
+            for sg in groups if sg["sheet"]]
+    with cf.ProcessPoolExecutor(max_workers=CONFIG.get("workers") or None) as ex:
+        list(ex.map(_sheet_job, jobs, chunksize=4))
+    return len(jobs)
+
+
+SHEET_TILES = {  # (columns, tile px) by number of photos; no scores that bias the choice
+    "small": [(2, 2, 600), (4, 2, 520), (9, 3, 420), (99, 4, 360)],   # fast model
+    "hd":    [(2, 2, 900), (4, 2, 760), (9, 3, 620), (99, 4, 520)],   # strong model, close calls
+}
+
+
+def contact_sheet(group, photos, out_path, title=None, size="small"):
+    n = len(photos)
+    cols, tile = next((c, t) for upto, c, t in SHEET_TILES[size] if n <= upto)
+    pad = 14
+    rows = (n + cols - 1) // cols
+    th = tile
+    W = cols * (tile + pad) + pad
+    H = rows * (th + 60 + pad) + pad + 50
+    sheet = Image.new("RGB", (W, H), (24, 24, 24))
+    d = ImageDraw.Draw(sheet)
+    try:
+        font = ImageFont.truetype("arial.ttf", 26)
+        small = ImageFont.truetype("arial.ttf", 18)
+    except OSError:
+        font, small = ImageFont.load_default(size=26), ImageFont.load_default(size=18)
+    d.text((pad, 12), title or f"Group {group}: pick the best photo(s)", fill=(235, 235, 235), font=font)
+    for i, p in enumerate(photos):
+        r, c = divmod(i, cols)
+        x = pad + c * (tile + pad)
+        y = 50 + pad + r * (th + 60 + pad)
+        with Image.open(p["preview_abs"]) as im:
+            im = ImageOps.contain(im, (tile, th))
+            sheet.paste(im, (x + (tile - im.width) // 2, y + (th - im.height) // 2))
+        d.text((x, y + th + 6), p["label"], fill=(255, 210, 80), font=font)
+        d.text((x + 40, y + th + 10), p["time"][11:19], fill=(200, 200, 200), font=small)
+    sheet.save(out_path, "JPEG", quality=82)
+
+
+# ---------------------------------------------------------------- examples
+# Søren's own reviewed picks, shown to the AI with every request. Kept outside Library,
+# so they survive deleting a run and come along to the MacBook with the PhotoCull folder.
+EXAMPLES = ROOT / "examples"
+EXAMPLES_PER_IMAGE = 4
+
+
+def _fonts(big, small):
+    try:
+        return ImageFont.truetype("arial.ttf", big), ImageFont.truetype("arial.ttf", small)
+    except OSError:
+        return ImageFont.load_default(size=big), ImageFont.load_default(size=small)
+
+
+def example_sheet(title, photos, kept, tile=200, cols=6, either=()):
+    """One example: every frame of a burst, his kept frames framed green, dropped ones red,
+    close calls (either one is fine) yellow."""
+    pad, lab = 10, 34
+    rows = (len(photos) + cols - 1) // cols
+    sheet = Image.new("RGB", (cols * (tile + pad) + pad, 48 + rows * (tile + lab + pad) + pad), (24, 24, 24))
+    d = ImageDraw.Draw(sheet)
+    font, small = _fonts(24, 20)
+    d.text((pad, 12), title, fill=(235, 235, 235), font=font)
+    for i, (label, path) in enumerate(photos):
+        r, c = divmod(i, cols)
+        x, y = pad + c * (tile + pad), 48 + r * (tile + lab + pad)
+        with Image.open(path) as im:
+            im = ImageOps.contain(im.convert("RGB"), (tile - 8, tile - 8))
+        keep = label in kept                      # no dimming: the photo itself stays as shot
+        tag, colour, text = (("either", (230, 190, 40), (240, 210, 90)) if label in either else
+                             ("KEPT", (40, 200, 90), (90, 230, 120)) if keep else
+                             ("dropped", (200, 60, 60), (230, 110, 110)))
+        ox, oy = x + (tile - im.width) // 2, y + (tile - im.height) // 2
+        d.rectangle((ox - 5, oy - 5, ox + im.width + 4, oy + im.height + 4), fill=colour)
+        sheet.paste(im, (ox, oy))
+        d.text((x, y + tile + 4), label, fill=(255, 210, 80), font=font)
+        d.text((x + 30, y + tile + 7), tag, fill=text, font=small)
+    return sheet
+
+
+def build_example_images():
+    """Stack the example sheets into a few images (fewer attachments per AI request)."""
+    data = load_json(EXAMPLES / "examples.json", {"examples": []})
+    sheets = [EXAMPLES / e["sheet"] for e in data["examples"] if (EXAMPLES / e["sheet"]).exists()]
+    out = []
+    for k in range(0, len(sheets), EXAMPLES_PER_IMAGE):
+        ims = [Image.open(s) for s in sheets[k:k + EXAMPLES_PER_IMAGE]]
+        w, h = max(i.width for i in ims), sum(i.height for i in ims) + 20 * (len(ims) - 1)
+        comb = Image.new("RGB", (w, h), (60, 60, 60))
+        y = 0
+        for i in ims:
+            comb.paste(i, (0, y))
+            y += i.height + 20
+            i.close()
+        path = EXAMPLES / f"_combined_{k // EXAMPLES_PER_IMAGE + 1}.jpg"
+        comb.save(path, "JPEG", quality=80)
+        out.append(path)
+    for old in set(EXAMPLES.glob("_combined_*.jpg")) - set(out):
+        old.unlink()                              # leftovers from a longer list; our own files only
+    return out
+
+
+def load_examples():
+    """(images, text) to add to every AI request; empty when there are no examples."""
+    data = load_json(EXAMPLES / "examples.json", {"examples": []})
+    if not data["examples"]:
+        return [], ""
+    images = sorted(EXAMPLES.glob("_combined_*.jpg")) or build_example_images()
+    lines = []
+    for e in data["examples"]:
+        line = f"- Example {e['run']} {e['group']}: kept {', '.join(e['kept']) or 'none'} of {len(e['files'])}"
+        for labels, n in e.get("either", []):
+            line += (f", plus {n} of {'/'.join(labels)} (a close call: these are the same shot, "
+                     f"either is fine, but keep only {n})")
+        if e.get("note"):
+            line += f". His reason: {e['note']}"
+        lines.append(line)
+    text = (f"## Examples of Søren's own picks (the first {len(images)} attached image(s))\n\n"
+            "These are bursts Søren reviewed himself. Green frame and KEPT = he kept it; red frame and "
+            "'dropped' = he dropped it; yellow frame and 'either' = a close call where he keeps only one. They are NOT part of your task: do not answer for them.\n"
+            "Use them to calibrate: how many frames of a burst he keeps, when a small change of view "
+            "counts as a new photo for him, and which frame he prefers. When the rules and the "
+            "examples disagree, follow the examples.\n\n" + "\n".join(lines) + "\n\n")
+    return [str(p) for p in images], text
+
+
+def example_files(run_name):
+    """Photos of this run that are used as examples (left out when measuring agreement)."""
+    data = load_json(EXAMPLES / "examples.json", {"examples": []})
+    return {f for e in data["examples"] if e["run"] == run_name for f in e["files"]}
+
+
+def cmd_learn(a):
+    """Turn bursts from your reviewed picks (the answer key) into examples for the AI."""
+    run = resolve_run(a.run)
+    ref = load_json(W(run) / "reference.json", {}).get("picks") or {}
+    if not ref:
+        sys.exit("This run has no reviewed picks yet. Review it and click 'Done reviewing' first.")
+    st = load_json(W(run) / "state.json", {})
+    notes = load_json(W(run) / "review_comments.json", {})
+    groups = {g["id"]: g for g in st["groups"]}
+    sets = answer_sets(load_json(W(run) / "reference.json", {}))
+    EXAMPLES.mkdir(exist_ok=True)
+    data = load_json(EXAMPLES / "examples.json", {"examples": []})
+    wanted = [g.upper() for g in a.groups]
+    data["examples"] = [e for e in data["examples"] if not (e["run"] == run.name and e["group"] in wanted)]
+    for gid in wanted:
+        g = groups.get(gid)
+        if not g or len(g["photos"]) < 2:
+            log(f"  {gid}: not a burst in {run.name}, skipped.")
+            continue
+        if any(p["file"] not in ref for p in g["photos"]):
+            log(f"  {gid}: the photos differ from your reviewed picks, skipped.")
+            continue
+        kept = [p["label"] for p in g["photos"] if ref[p["file"]] == "keep" and p["file"] not in sets]
+        either = {}
+        for p in g["photos"]:
+            if p["file"] in sets:
+                k, n = sets[p["file"]]
+                either.setdefault(k, ([], n))[0].append(p["label"])
+        either = list(either.values())
+        title = f"Example {run.name} {gid}: Soren kept {', '.join(kept) or 'none'}" + "".join(
+            f" + {n} of {'/'.join(ls)}" for ls, n in either)
+        img = f"{run.name}_{gid}.jpg"
+        example_sheet(title, [(p["label"], W(run) / p["preview"]) for p in g["photos"]],
+                      kept, either={l for ls, _ in either for l in ls}).save(EXAMPLES / img, "JPEG", quality=82)
+        data["examples"].append({"run": run.name, "group": gid, "title": title, "sheet": img,
+                                 "kept": kept, "either": either, "files": [p["file"] for p in g["photos"]],
+                                 "note": notes.get(gid, "")})
+        log(f"  {gid}: kept {', '.join(kept) or 'none'} of {len(g['photos'])}")
+    save_json(EXAMPLES / "examples.json", data)
+    n = len(build_example_images())
+    log(f"{len(data['examples'])} examples ready, sent to the AI as {n} extra image(s) per request.")
+
+
+# ----------------------------------------------------------------- prepare
+def card_folders():
+    """Mounted camera cards (drives with a DCIM folder)."""
+    if os.name == "nt":
+        import string
+        roots = [Path(f"{d}:/") for d in string.ascii_uppercase if d not in "AC"]
+    else:
+        roots = [p for base in ("/Volumes", "/media", "/mnt") if Path(base).exists()
+                 for p in Path(base).iterdir()]
+    return [r / "DCIM" for r in roots if (r / "DCIM").is_dir()]
+
+
+def find_card():
+    """Find a mounted camera card (a drive with a DCIM folder)."""
+    cards = card_folders()
+    if not cards:
+        sys.exit("No camera card found. Insert the SD card, or give the path: python cull.py go D:\\DCIM")
+    if len(cards) > 1:
+        sys.exit("Several cards found: " + ", ".join(map(str, cards)) + ". Give the path explicitly.")
+    return cards[0]
+
+
+def find_photos(source):
+    source = Path(source)
+    out = []
+    for p in source.rglob("*"):
+        if p.is_file() and not p.name.startswith("._") and p.suffix.lower() in PHOTO_EXT:
+            out.append(p)
+    return out
+
+
+def cmd_prepare(a):
+    t0 = dt.datetime.now()
+    if a.source in (None, "auto"):
+        a.source = find_card()
+    photos = find_photos(a.source)
+    log(f"Found {len(photos)} photos on {a.source}")
+
+    items = []
+    for p in photos:
+        when = capture_time(p)
+        if a.date_from and when.date() < a.date_from:
+            continue
+        if a.date_to and when.date() > a.date_to:
+            continue
+        items.append({"src": p, "when": when, "id": quick_id(p, when)})
+    if not items:
+        log("No photos found for that selection.")
+        return None
+    items.sort(key=lambda x: x["when"])
+    first, last = items[0]["when"].date(), items[-1]["when"].date()
+    run_name = f"{first}" if first == last else f"{first}_to_{last}"
+    run = LIBRARY / run_name
+    n = 2
+    while run.exists() and (W(run) / "state.json").exists():   # finished earlier: new folder
+        run = LIBRARY / f"{run_name}_{n}"
+        n += 1
+    if run.exists():
+        log("Continuing an interrupted copy (photos already copied are skipped).")
+    for sub in ("originals", "previews", "sheets", "batches", "picks"):
+        (W(run) / sub).mkdir(parents=True, exist_ok=True)
+    log(f"{len(items)} new photos ({first} to {last}) -> {run}")
+    progress(run=run.name, status="running", step="copy",
+             steps={"copy": [0, len(items)], "previews": [0, len(items)]})
+
+    # 1. Verified copy off the card.
+    for i, it in enumerate(items, 1):
+        dst = W(run) / "originals" / it["src"].name
+        alt = W(run) / "originals" / f'{it["when"]:%Y%m%d_%H%M%S}_{it["src"].name}'
+        st = it["src"].stat()
+        done = next((d for d in (dst, alt) if d.exists() and d.stat().st_size == st.st_size
+                     and int(d.stat().st_mtime) == int(st.st_mtime)), None)
+        if done:                                   # copied by an interrupted earlier run
+            it["sha256"], it["original"] = None, done
+            continue
+        if dst.exists():
+            dst = alt
+        it["sha256"] = copy_verified(it["src"], dst)
+        it["original"] = dst
+        for side in SIDECAR_EXT:
+            raf = it["src"].with_suffix(side.upper())
+            if raf.exists():
+                copy_verified(raf, dst.with_suffix(side.upper()))
+        if i % 50 == 0 or i == len(items):
+            log(f"  copied and verified {i}/{len(items)}")
+        if i % 5 == 0 or i == len(items):
+            progress(steps={"copy": [i, len(items)]})
+
+    # 2. Previews and scores, in parallel.
+    jobs = [(str(it["original"]), str(W(run) / "previews" / it["original"].name)) for it in items]
+    with cf.ProcessPoolExecutor(max_workers=CONFIG.get("workers") or None) as ex:
+        results = list(ex.map(analyse, jobs, chunksize=4))
+    log("  previews and scores done")
+    progress(step="groups", steps={"copy": [len(items), len(items)], "previews": [len(items), len(items)]})
+
+    recs = []
+    for it, res in zip(items, results):
+        recs.append({
+            "id": it["id"], "file": it["original"].name,
+            "time": it["when"].isoformat(), "sha256": it["sha256"],
+            "preview": f'previews/{it["original"].name}', **res,
+        })
+
+    # 3+4. Group by time and run the technical check.
+    state_groups = build_groups(recs)
+
+    # 5. Contact sheets for the groups the agent must judge (parallel).
+    make_sheets(run, state_groups)
+
+    # 6. Batches for the AI step.
+    nb = make_batches(run, state_groups, a.batches)
+
+    state = {"run": run.name, "source": str(a.source), "created": t0.isoformat(),
+             "groups": state_groups, "finished": False}
+    save_json(W(run) / "state.json", state)
+
+    n_rej = sum(p["pass1"] == "reject" for sg in state_groups for p in sg["photos"])
+    todo = [sg for sg in state_groups if sg["decision"] is None]
+    secs = (dt.datetime.now() - t0).total_seconds()
+    log("")
+    log(f"Prepared run {run.name} in {secs:.0f}s")
+    log(f"  {len(recs)} photos")
+    log(f"  {n_rej} look unusable (the AI double-checks them)")
+    nbur = sum(1 for g in state_groups if g.get("kind") == "burst")
+    nsta = sum(len(g["photos"]) for g in state_groups if g.get("kind") == "standalone")
+    log(f"  {nbur} bursts to compare, {nsta} standalone shots to check, in {nb} batches")
+    progress(step="ai", bursts=nbur, standalone=nsta)
+    return run
+
+
+def make_batches(run, state_groups, n=None):
+    """Split the undecided groups into small batches (whole groups, balanced by photos)."""
+    for old in list((W(run) / "batches").glob("batch_*")) + list((W(run) / "batches").glob("esc_*")):
+        old.unlink()                              # our own working files only
+    todo = [sg for sg in state_groups if sg["decision"] is None]
+    if not todo:
+        return 0
+    per = CONFIG["judge"].get("max_groups_per_batch", 10)
+    nb = n or max(CONFIG["judge"]["parallel"], -(-len(todo) // per))
+    nb = min(nb, len(todo))
+    bins = [{"photos": 0, "groups": []} for _ in range(nb)]
+    for sg in sorted(todo, key=lambda s: -len(s["photos"])):
+        b = min((b for b in bins if len(b["groups"]) < per) or bins, key=lambda b: b["photos"])
+        b["groups"].append(sg)
+        b["photos"] += len(sg["photos"])
+    for bi, b in enumerate(bins, 1):
+        save_json(W(run) / "batches" / f"batch_{bi}.json", {
+            "batch": bi,
+            "output": f"picks/batch_{bi}.json",
+            "groups": [{
+                "group": sg["id"],
+                "kind": sg.get("kind", "burst"),
+                "sheet": sg["sheet"],
+                "photos": [{"label": p["label"], "file": p["file"]} for p in sg["photos"]],
+            } for sg in sorted(b["groups"], key=lambda g: g["id"])],
+        })
+    return nb
+
+
+# ------------------------------------------------------------------- judge
+JUDGE_TASK = """# Photo culling task
+
+You are doing a first-pass cull of travel photos. Follow these rules:
+
+{rules}
+
+{examples}## Your groups
+
+Each group is one contact sheet image (attached, and also on disk at the path shown).
+The tiles on a sheet are labelled with letters. For every group, decide which letters to keep.
+Groups marked STANDALONE are not bursts: their photos are unrelated, so do not compare them with each other.
+Judge each photo on its own and keep it unless it is clearly a failed or accidental shot (lens cap, the ground,
+a pocket shot, badly out of focus by mistake, hopelessly wrong exposure). Intentional darkness, blur or odd
+framing is fine. When in doubt, keep. For bursts, an empty keep list is allowed only if every frame is a failure.
+
+{groups}
+
+## Answer
+
+Reply with ONLY a JSON object, no other text, one entry per group, for example:
+{{"G001": {{"keep": ["A"], "sure": true, "note": "B is soft"}}, "G002": {{"keep": ["A", "C"], "sure": false, "note": "A and C are close; A has the better gesture, C the cleaner background"}}}}
+Set "sure" to false only when two or more frames are genuinely competing for the best moment (for example a moving
+subject where one frame has the better timing and another the better sharpness or composition) and you cannot
+tell which is better. Frames that merely look alike, where one is clearly better or both are kept, are "sure": true.
+Include all {n} groups. Do not create or change any files.
+"""
+
+
+def extract_json(text):
+    """Find the last JSON object in an agent's output."""
+    end = text.rfind("}")
+    while end != -1:
+        start = text.rfind("{", 0, end)
+        depth = 0
+        for k in range(end, -1, -1):
+            ch = text[k]
+            if ch == "}":
+                depth += 1
+            elif ch == "{":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        obj = json.loads(text[k:end + 1])
+                        if isinstance(obj, dict) and any(str(x)[:1] in ("G", "S") for x in obj):
+                            return obj
+                    except json.JSONDecodeError:
+                        pass
+                    break
+        end = text.rfind("}", 0, end)
+    return None
+
+
+def run_jobs(run, jobs, a, on_done=None):
+    """Run headless agents, a.parallel at a time. jobs: list of (batch_path, data, tier).
+    on_done(path, data, tier) may return more jobs, which start right away."""
+    agent = a.agent or CONFIG["judge"]["agent"]
+    template = CONFIG["judge"]["commands"][agent]
+    rules = (ROOT / "taste.md").read_text(encoding="utf-8")
+    ex_images, ex_text = load_examples()
+
+    def launch(bpath, data, tier, attempt=1):
+        model = CONFIG["judge"]["tiers"][agent][tier]
+        task = W(run) / "batches" / f"{bpath.stem}.task.md"
+        sheets = ex_images + [str(W(run) / g["sheet"]) for g in data["groups"]]
+        lines = [f"- Image {k}: group {g['group']}"
+                 f"{' (STANDALONE: judge each photo on its own)' if g.get('kind') == 'standalone' else ''}"
+                 f", letters {', '.join(p['label'] for p in g['photos'])} (file: {W(run) / g['sheet']})"
+                 for k, g in enumerate(data["groups"], len(ex_images) + 1)]
+        task.write_text(JUDGE_TASK.format(rules=rules, examples=ex_text, groups="\n".join(lines),
+                                          n=len(data["groups"])), encoding="utf-8-sig")
+        # One line, no quotes: survives Windows command-line parsing.
+        prompt = f"Read {task} and do exactly what it says."
+        # On the Mac the task goes in directly (stdin), so the agent needs no file tools to read it:
+        # fewer steps, fewer tokens, nothing to break.
+        piped = sys.platform == "darwin" and agent == "codex"
+        if piped:
+            prompt = "-"
+        answer = W(run) / "batches" / f"{bpath.stem}.answer.txt"
+        if answer.exists():
+            answer.unlink()                       # our own working file
+        parts = list(template)
+        if (attempt > 1 or state["no_sandbox"]) and "--sandbox" in parts:  # retry without it
+            k = parts.index("--sandbox")
+            del parts[k:k + 2]
+        cmd = []
+        for part in parts:
+            if part == "{images}":
+                cmd.append(",".join(sheets))
+            else:
+                cmd.append(part.replace("{prompt}", prompt).replace("{answer}", str(answer))
+                           .replace("{model}", model["model"])
+                           .replace("{effort}", model.get("effort", "")))
+        exe = shutil.which(cmd[0])
+        if not exe:
+            sys.exit(f"\nThe '{cmd[0]}' command is not installed, so the AI step can't run.\n"
+                     f"Start the flow with 'Cull photos' (it installs what is missing) "
+                     f"and it continues where it stopped.")
+        cmd[0] = exe
+        logf = open(W(run) / "batches" / f"{bpath.stem}.log", "w", encoding="utf-8")
+        quiet = {"creationflags": 0x08000000} if os.name == "nt" else {}   # no console windows popping up
+        if not piped:
+            return subprocess.Popen(cmd, cwd=run, stdout=logf, stderr=subprocess.STDOUT,
+                                    stdin=subprocess.DEVNULL, **quiet)
+        proc = subprocess.Popen(cmd, cwd=run, stdout=logf, stderr=subprocess.STDOUT,
+                                stdin=subprocess.PIPE)
+        proc.stdin.write(task.read_text(encoding="utf-8-sig").encode("utf-8"))
+        proc.stdin.close()
+        return proc
+
+    def collect(bpath, data):
+        for f in (W(run) / "batches" / f"{bpath.stem}.answer.txt",
+                  W(run) / "batches" / f"{bpath.stem}.log"):
+            if f.exists():
+                obj = extract_json(f.read_text(encoding="utf-8", errors="replace"))
+                ids = {g["group"] for g in data["groups"]}
+                obj = {k: v for k, v in (obj or {}).items() if k in ids}   # never answers for examples
+                if obj:
+                    save_json(W(run) / data["output"], obj)
+                    return True
+        return False
+
+    queue = [(b, d, t, 1) for b, d, t in jobs]
+    running, failed = [], []
+    total = {"n": len(queue), "done": 0}
+    progress(step="ai", status="running", steps={"ai": [0, total["n"]]})
+    state = {"no_sandbox": False, "limit": None, "usage": None, "tick": 0, "ok": 0}
+    while running or (queue and not state["limit"]):      # paused or stopped: let running ones finish
+        state["tick"] += 1
+        if state["tick"] % 30 == 0:
+            u = plan_usage()
+            if u and u != state["usage"]:
+                state["usage"] = u
+                log(f"  plan: {usage_line(u)}")
+                progress(plan=u)
+        while queue and len(running) < a.parallel and not state["limit"]:
+            b, d, t, attempt = queue.pop(0)
+            running.append((b, d, t, attempt, launch(b, d, t, attempt)))
+        for item in list(running):
+            b, d, t, attempt, proc = item
+            if proc.poll() is None:
+                continue
+            running.remove(item)
+            if collect(b, d):
+                state["ok"] += 1
+                total["done"] += 1
+                log(f"  {b.stem}: done")
+                if on_done:
+                    left = sum(1 for q in queue if q[2] == "first") + \
+                           sum(1 for r in running if r[2] == "first")
+                    new = on_done(b, d, t, left)
+                    total["n"] += len(new)
+                    queue.extend((nb, nd, nt, 1) for nb, nd, nt in new)
+                progress(steps={"ai": [total["done"], total["n"]]})
+                continue
+            logtxt = (W(run) / "batches" / f"{b.stem}.log").read_text(encoding="utf-8", errors="replace")
+            if re.search(r"usage limit|rate limit", logtxt, re.I):
+                if not state["limit"]:                   # plan limit: pause, redo later
+                    m = re.search(r"try again (at [^\n]+?|in [^\n]+?)\.?\s*$", logtxt, re.I | re.M)
+                    state["limit"] = m.group(1) if m else "later"
+                    log("  Plan usage limit reached. Pausing; nothing is lost.")
+                continue
+            if attempt < 2:
+                if "sandbox" in logtxt.lower():
+                    state["no_sandbox"] = True              # not supported here: stop using it
+                log(f"  {b.stem}: failed, retrying")
+                queue.append((b, d, t, attempt + 1))
+            else:
+                log(f"  {b.stem}: FAILED, see {b.stem}.log")
+                failed.append((b, t))
+                if len(failed) >= 2 and not state["ok"] and not state["limit"]:
+                    # Nothing has worked yet: something is broken. Stop instead of spending the plan.
+                    state["limit"] = "after the problem is fixed"
+                    log("  Stopping: every batch so far failed in the same way, so the rest are not started.")
+                    log(f"  Nothing is lost. Ask Claude or Codex to look at {b.stem}.log in _work/batches.")
+        threading.Event().wait(1)
+    if state["limit"]:
+        return {"limit": state["limit"], "failed": failed}
+    esc_failed = [b for b, t in failed if t == "escalate"]
+    if esc_failed:
+        log(f"Note: the strong model failed on {len(esc_failed)} batches; the fast model's "
+            f"choice is used there. See the .log files in _work\\batches.")
+    return {"limit": None, "failed": failed}
+
+
+def plan_usage():
+    """Latest plan limits as reported to Codex (5-hour and weekly), from its session files.
+    Searches newest first, skipping sessions without usage data (e.g. ones that failed on the
+    limit). Returns None when nothing is found."""
+    root = Path.home() / ".codex" / "sessions"
+    if not root.exists():
+        return None
+    try:
+        files = sorted(root.rglob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:600]
+    except OSError:
+        return None
+    for f in files:
+        last = None
+        try:
+            with f.open(encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if '"rate_limits"' in line and "used_percent" in line:
+                        last = line
+        except OSError:
+            continue
+        if not last:
+            continue
+        try:
+            stack = [json.loads(last)]
+        except json.JSONDecodeError:
+            continue
+        while stack:
+            x = stack.pop()
+            if isinstance(x, dict):
+                rl = x.get("rate_limits")
+                if isinstance(rl, dict) and rl.get("primary"):
+                    sec = rl.get("secondary") or {}
+                    return {"five_hour": rl["primary"].get("used_percent"),
+                            "weekly": sec.get("used_percent"),
+                            "five_hour_resets": rl["primary"].get("resets_at"),
+                            "weekly_resets": sec.get("resets_at")}
+                stack.extend(v for v in x.values() if isinstance(v, (dict, list)))
+            elif isinstance(x, list):
+                stack.extend(x)
+    return None
+
+
+def usage_line(u):
+    return (f"5-hour {u['five_hour']:.0f}% used · weekly {u['weekly']:.0f}% used"
+            if u and u.get("five_hour") is not None else "plan usage not available")
+
+
+def batch_files(run, prefix):
+    return sorted((W(run) / "batches").glob(f"{prefix}_*.json"),
+                  key=lambda p: int(p.stem.split("_")[1]))
+
+
+def cmd_judge(a):
+    """Two tiers: a fast model judges every group and says if it is sure; the strong model
+    re-judges the close calls. Close calls start as soon as their first batch is done."""
+    run = resolve_run(a.run)
+    st = load_json(W(run) / "state.json", {})
+    per = CONFIG["judge"].get("max_groups_per_batch", 5)
+    existing = [load_json(b, {}) for b in batch_files(run, "batch")]
+    if not any((W(run) / "picks").glob("*.json")) and any(len(b.get("groups", [])) > per for b in existing):
+        make_batches(run, st["groups"])           # runs prepared by an older version
+    agent = a.agent or CONFIG["judge"]["agent"]
+    tiers = CONFIG["judge"]["tiers"][agent]
+    by_id = {g["id"]: g for g in st["groups"]}
+    fast = CONFIG["judge"].get("fast_burst_seconds", 3)
+    mode = getattr(a, "mode", None) or st.get("mode") or CONFIG["judge"].get("mode", "tiered")
+    if st.get("mode") != mode:
+        st["mode"] = mode
+        save_json(W(run) / "state.json", st)
+    queued_esc = set()
+    for f in batch_files(run, "esc"):
+        queued_esc.update(g["group"] for g in load_json(f, {}).get("groups", []))
+    counter = {"esc": len(batch_files(run, "esc"))}
+
+    def fast_burst(g):
+        t = sorted(dt.datetime.fromisoformat(p["time"]) for p in g["photos"])
+        return any((t[k + 1] - t[k]).total_seconds() <= fast for k in range(len(t) - 1))
+
+    def close_calls(answers):
+        """Burst: the fast model was not sure, or it kept one frame of a fast burst.
+        Standalone: the fast model wants to drop a photo (the strong model must agree)."""
+        out = []
+        for gid, v in answers.items():
+            if not isinstance(v, dict) or gid not in by_id or gid in queued_esc:
+                continue
+            g = by_id[gid]
+            if g.get("kind") == "standalone":
+                if len(set(v.get("keep", []))) < len(g["photos"]):
+                    out.append(gid)
+            elif v.get("sure") is False or (len(v.get("keep", [])) == 1 and fast_burst(g)):
+                out.append(gid)
+        return out
+
+    def esc_job(gids):
+        counter["esc"] += 1
+        n = counter["esc"]
+        queued_esc.update(gids)
+        make_sheets(run, [by_id[gid] for gid in gids], size="hd")
+        data = {"batch": n, "output": f"picks/esc_{n}.json",
+                "groups": [{"group": gid, "kind": by_id[gid].get("kind", "burst"),
+                            "sheet": hd_sheet(by_id[gid]),
+                            "photos": [{"label": p["label"], "file": p["file"]}
+                                       for p in by_id[gid]["photos"]]} for gid in gids]}
+        path = W(run) / "batches" / f"esc_{n}.json"
+        save_json(path, data)
+        return (path, data, "escalate")
+
+    pool = []
+
+    def on_done(path, data, tier, first_left=0):
+        """Collect close calls; send them to the strong model in full batches."""
+        if mode == "strong":
+            return []
+        if tier == "first":
+            pool.extend(close_calls(load_json(W(run) / data["output"], {})))
+        out = []
+        while len(pool) >= per or (pool and first_left == 0):
+            gids, pool[:] = pool[:per], pool[per:]
+            out.append(esc_job(gids))
+        return out
+
+    jobs = []
+    # Unfinished close-call batches from an interrupted run.
+    for f in batch_files(run, "esc"):
+        d = load_json(f, {})
+        if not (W(run) / d["output"]).exists():
+            jobs.append((f, d, "escalate"))
+    # Step 1 batches still to do; finished ones may still owe close calls.
+    if mode == "strong":                          # quality reference: strong model, large images
+        todo = [by_id[g["group"]] for f in batch_files(run, "batch")
+                for g in load_json(f, {}).get("groups", []) if g["group"] in by_id]
+        if any(not (W(run) / hd_sheet(g)).exists() for g in todo):
+            make_sheets(run, todo, size="hd")
+    for f in batch_files(run, "batch"):
+        d = load_json(f, {})
+        if mode == "strong":
+            for g in d["groups"]:
+                g["sheet"] = hd_sheet(by_id[g["group"]])
+        if a.redo or not (W(run) / d["output"]).exists():
+            jobs.append((f, d, "escalate" if mode == "strong" else "first"))
+        else:
+            jobs.extend(on_done(f, d, "first", first_left=1))
+    first_pending = sum(1 for j in jobs if j[2] == "first")
+    jobs.extend(on_done(None, None, "none", first_left=first_pending))
+    before = plan_usage()
+    if jobs:
+        log(f"Plan before: {usage_line(before)}")
+        if mode == "strong":
+            log(f"AI (quality reference): {tiers['escalate']['model']} judges every group, "
+                f"{a.parallel} at a time.")
+        else:
+            log(f"AI: {tiers['first']['model']} judges every group; close calls go to "
+                f"{tiers['escalate']['model']} as soon as they are found. {a.parallel} at a time.")
+        result = run_jobs(run, jobs, a, on_done)
+        if not result["limit"] and pool:
+            result = run_jobs(run, on_done(None, None, "none", first_left=0), a, on_done)
+        after = plan_usage()
+        if before and after and after.get("five_hour") is not None:
+            log(f"Plan after:  {usage_line(after)}  "
+                f"(this run: 5-hour +{after['five_hour'] - before['five_hour']:.0f}%, "
+                f"weekly +{after['weekly'] - before['weekly']:.0f}%)")
+        if result["limit"] == "after the problem is fixed":
+            progress(status="failed", message="Every AI batch failed, so the run stopped early. "
+                     "Nothing is lost. Ask Claude to look at the logs in _work/batches.")
+            log("")
+            log("The AI step stopped early because every batch failed. Double-click the same shortcut")
+            log("again once the problem is fixed. It continues where it stopped.")
+            return "paused"
+        if result["limit"]:
+            progress(status="paused", until=result["limit"],
+                     message=f"Your plan's 5-hour limit is reached. Codex says: try again {result['limit']}.")
+            log("")
+            log(f"Your plan's usage limit is reached. Codex says: try again {result['limit']}.")
+            log("Then double-click the same shortcut again. It continues where it stopped.")
+            return "paused"
+    merge_picks(run)
+
+
+def merge_picks(run):
+    """Combine the answers: the strong model's answer wins for close calls."""
+    state = load_json(W(run) / "state.json", {})
+    picks = {}
+    tiers = CONFIG["judge"]["tiers"][CONFIG["judge"]["agent"]]
+    strong_only = state.get("mode") == "strong"
+    for prefix, tag in (("batch", ""), ("esc", "Checked by the strong model. ")):
+        by = tiers["escalate"]["model"] if (prefix == "esc" or strong_only) else tiers["first"]["model"]
+        for f in sorted((W(run) / "picks").glob(f"{prefix}_*.json")):
+            try:
+                for gid, v in load_json(f, {}).items():
+                    if isinstance(v, dict):
+                        picks[gid] = dict(v, note=tag + str(v.get("note", "")), decided_by=by)
+            except json.JSONDecodeError:
+                log(f"  could not read {f.name}")
+    missing = []
+    for sg in state["groups"]:
+        if sg["sheet"]:
+            if sg["id"] in picks:
+                sg["decision"] = picks[sg["id"]]
+            elif sg["decision"] is None:
+                missing.append(sg["id"])
+    save_json(W(run) / "state.json", state)
+    if missing:
+        log(f"Still undecided: {', '.join(missing)}. Double-click again to continue.")
+        return False
+    r = sort_run(run)
+    c = r["counts"]
+    log(f"Done: {c['keep']} keepers, {c['maybe']} not kept, {c['reject']} unusable.")
+    progress(status="done", step="review", run=run.name, keepers=c["keep"], not_kept=c["maybe"],
+             unusable=c["reject"])
+    log(f"Keepers: {r['folder']}")
+    compare_with_reference(run)                  # reads the state as just sorted
+    if (W(run) / "feedback.json").exists():
+        (W(run) / "feedback.json").unlink()      # new picks: the old review no longer applies
+    write_feedback(run)
+    return True
+
+
+def answer_sets(ref):
+    """Close calls in the answer key: {file: (set index, how many of the set to keep)}."""
+    return {f: (k, e.get("keep", 1)) for k, e in enumerate(ref.get("one_of", [])) for f in e["files"]}
+
+
+def compare_with_reference(run, state=None):
+    """How close are the AI's picks to your reviewed picks (the answer key)?
+    A close call ("either of these is fine") counts as agreed when the AI keeps the right number of them."""
+    ref = load_json(W(run) / "reference.json", {})
+    state = state or load_json(W(run) / "state.json", {})
+    if not ref.get("picks"):
+        return None
+    shown = example_files(run.name)             # the AI saw your picks of these: not a fair test
+    sets = answer_sets(ref)
+    key = {f: ("keep" if v == "keep" else "drop") for f, v in ref["picks"].items() if f not in shown}
+    lost = extra = same = 0
+    set_kept, set_size = {}, {}
+    for sg in state["groups"]:
+        for p in sg["photos"]:
+            f = p["file"]
+            if f not in key:
+                continue
+            now = "keep" if p.get("final") == "keep" else "drop"
+            if f in sets:
+                k, want = sets[f]
+                set_kept[k] = set_kept.get(k, 0) + (now == "keep")
+                set_size[k] = (set_size.get(k, (0, want))[0] + 1, want)
+            elif now == key[f]:
+                same += 1
+            elif key[f] == "keep":
+                lost += 1
+            else:
+                extra += 1
+    for k, (n, want) in set_size.items():
+        got = set_kept.get(k, 0)
+        lost += max(0, want - got)
+        extra += max(0, got - want)
+        same += n - abs(want - got)
+    total = same + lost + extra
+    if total:
+        log("")
+        extra_txt = f" (the {len(shown)} photos used as examples are left out)" if shown else ""
+        log(f"Compared with your reviewed picks: agrees on {same / total:.0%} of {total} photos{extra_txt}.")
+        if set_size:
+            log(f"  {len(set_size)} close calls count as agreed when the AI keeps one of the frames.")
+        log(f"  {lost} photos you kept were dropped (lost), {extra} you dropped were kept (extra).")
+        log("  The review page shows them under 'Differences'.")
+    return {"same": same, "lost": lost, "extra": extra}
+
+
+# ------------------------------------------------------------------ review
+def build_review_data(run):
+    state = load_json(W(run) / "state.json", {})
+    refdata = load_json(W(run) / "reference.json", {})
+    ref, sets = refdata.get("picks", {}), answer_sets(refdata)
+    draft = load_json(W(run) / "review_draft.json", {})
+    groups = []
+    for sg in state["groups"]:
+        dec = sg["decision"] or {"keep": [], "note": "Not judged yet"}
+        photos = []
+        for p in sg["photos"]:
+            if p["label"] in dec.get("keep", []):
+                status = "keep"
+            elif p["pass1"] == "reject":
+                status = "reject"
+            else:
+                status = "maybe"
+            photos.append({"file": p["file"], "label": p["label"], "preview": p["preview"],
+                           "time": p["time"],
+                           "status": draft.get(p["file"], p.get("final", status)),
+                           "ai": status, "tech": p["pass1"] == "reject",
+                           "ref": "either" if p["file"] in sets else ref.get(p["file"]),
+                           "refset": sets.get(p["file"], (None, 0))[0],
+                           "refkeep": sets.get(p["file"], (None, 0))[1],
+                           "reason": p["pass1_reason"]})
+        groups.append({"id": sg["id"], "kind": sg.get("kind", "burst"), "note": dec.get("note", ""),
+                       "judged": sg["decision"] is not None, "photos": photos})
+    fb = load_json(W(run) / "feedback.json", {})
+    return {"run": state["run"], "finished": state.get("finished", False),
+            "review_done": fb.get("review_done", False), "groups": groups,
+            "comments": load_json(W(run) / "review_comments.json", {})}
+
+
+def write_feedback(run, done=False):
+    """Søren's review compared with the AI, in one file the assistant (or Codex) can read."""
+    st = load_json(W(run) / "state.json", {})
+    comments = load_json(W(run) / "review_comments.json", {})
+    fb_path = W(run) / "feedback.json"
+    old = load_json(fb_path, {})
+    changes, n_photos, by_model = [], 0, {}
+    for g in st["groups"]:
+        dec = g.get("decision") or {}
+        model = dec.get("decided_by", "none (kept without AI)")
+        stats = by_model.setdefault(model, {"groups": 0, "groups_changed": 0, "photos_changed": 0})
+        stats["groups"] += 1
+        changed_here = []
+        for p in g["photos"]:
+            n_photos += 1
+            ai = ("keep" if p["label"] in dec.get("keep", [])
+                  else "reject" if p["pass1"] == "reject" else "maybe")
+            final = p.get("final", ai)
+            if (final == "keep") != (ai == "keep"):
+                changed_here.append({"file": p["file"], "label": p["label"], "time": p["time"],
+                                     "ai": "kept" if ai == "keep" else "dropped",
+                                     "you": "kept" if final == "keep" else "dropped"})
+        notes = ([comments[g["id"]]] if g["id"] in comments else []) + \
+                [f'{p["file"]}: {comments[p["file"]]}' for p in g["photos"] if p["file"] in comments]
+        if changed_here or notes:
+            stats["groups_changed"] += 1 if changed_here else 0
+            stats["photos_changed"] += len(changed_here)
+            changes.append({"group": g["id"], "kind": g.get("kind", "burst"),
+                            "photos_in_group": len(g["photos"]), "decided_by": model,
+                            "ai_sure": dec.get("sure"), "ai_note": dec.get("note", ""),
+                            "ai_kept": dec.get("keep", []), "sheet": g.get("sheet"),
+                            "your_notes": notes, "changes": changed_here})
+    n_changed = sum(len(c["changes"]) for c in changes)
+    fb = {"run": st.get("run"), "mode": st.get("mode"),
+          "review_done": done or old.get("review_done", False),
+          "review_done_at": dt.datetime.now().isoformat() if done else old.get("review_done_at"),
+          "photos": n_photos, "photos_you_changed": n_changed,
+          "agreement": round(1 - n_changed / n_photos, 3) if n_photos else None,
+          "by_model": by_model, "changes": changes}
+    save_json(fb_path, fb)
+    return fb
+
+
+def sort_run(run, decisions=None):
+    """Write the Keepers / Not kept / Unusable folders (links, no extra disk space)."""
+    decisions = decisions or {}
+    state = load_json(W(run) / "state.json", {})
+    folders = {"keep": "Keepers", "maybe": "Not kept", "reject": "Unusable"}
+    for name in folders.values():
+        (run / name).mkdir(exist_ok=True)
+    counts = {"keep": 0, "maybe": 0, "reject": 0}
+    lines = ["file,result,ai_choice,reason"]
+    for sg in state["groups"]:
+        for p in sg["photos"]:
+            ai = ("keep" if sg["decision"] and p["label"] in sg["decision"].get("keep", [])
+                  else "reject" if p["pass1"] == "reject" else "maybe")
+            final = decisions.get(p["file"], p.get("final", ai))
+            p["final"] = final
+            counts[final] += 1
+            for k, folder in folders.items():          # move if the pick changed
+                old = run / folder / p["file"]
+                if k != final and old.exists():
+                    old.replace(run / folders[final] / p["file"])
+            dst = run / folders[final] / p["file"]
+            if not dst.exists():
+                try:
+                    os.link(W(run) / "originals" / p["file"], dst)
+                except OSError:
+                    shutil.copy2(W(run) / "originals" / p["file"], dst)
+            lines.append(f'{p["file"]},{final},{ai},"{p["pass1_reason"]}"')
+    (W(run) / "results.csv").write_text("\n".join(lines), encoding="utf-8")
+    state["finished"] = True
+    save_json(W(run) / "state.json", state)
+    return {"counts": counts, "folder": str(run / "Keepers")}
+
+
+def open_folder(path):
+    try:
+        if hasattr(os, "startfile"):
+            os.startfile(path)
+        else:
+            subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(path)])
+    except Exception:
+        pass
+
+
+class ReviewHandler(http.server.SimpleHTTPRequestHandler):
+    run = None
+
+    def __init__(self, *args, **kw):
+        super().__init__(*args, directory=str(W(self.run)), **kw)
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path in ("/", "/index.html"):
+            body = (ROOT / "review.html").read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/api/data":
+            self._json(build_review_data(self.run))
+        else:
+            super().do_GET()
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        payload = json.loads(self.rfile.read(length) or b"{}")
+        if self.path == "/api/save":                   # every change is applied at once
+            save_json(W(self.run) / "review_draft.json", payload.get("decisions", {}))
+            r = sort_run(self.run, payload.get("decisions", {}))
+            write_feedback(self.run)
+            self._json(r)
+        elif self.path == "/api/comment":              # Søren's reason, per burst or standalone shot
+            path = W(self.run) / "review_comments.json"
+            comments = load_json(path, {})
+            text = str(payload.get("text", "")).strip()
+            if text:
+                comments[str(payload.get("key"))] = text
+            else:
+                comments.pop(str(payload.get("key")), None)
+            save_json(path, comments)
+            write_feedback(self.run)
+            self._json({"ok": True})
+        elif self.path == "/api/done":                 # untouched now means "agreed"
+            save_json(W(self.run) / "review_draft.json", payload.get("decisions", {}))
+            sort_run(self.run, payload.get("decisions", {}))
+            fb = write_feedback(self.run, done=True)
+            self._json({"photos": fb["photos"], "changed": fb["photos_you_changed"],
+                        "agreement": fb["agreement"]})
+        elif self.path == "/api/open":
+            open_folder(self.run / "Keepers")
+            self._json({"ok": True})
+        elif self.path == "/api/finish":
+            save_json(W(self.run) / "review_draft.json", payload.get("decisions", {}))
+            self._json(sort_run(self.run, payload.get("decisions", {})))
+        else:
+            self.send_error(404)
+
+    def _json(self, data):
+        body = json.dumps(data).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def cmd_review(a):
+    run = resolve_run(a.run)
+    ReviewHandler.run = run
+    server = None
+    for port in range(a.port, a.port + 20):              # an older review window may hold a port
+        try:
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", port), ReviewHandler)
+            break
+        except OSError:
+            continue
+    if server is None:
+        sys.exit("Could not start the review page: no free port.")
+    url = f"http://127.0.0.1:{port}/"
+    log("")
+    log(f"The review page is open in your browser: {url}")
+    log("Close this window when you are done.")
+    if not a.no_browser:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+# ---------------------------------------------------------------- start page
+# A small local web page to run everything from: card status, start, progress, plan usage,
+# and the review. The flow itself runs as "cull.py go --no-review" in the background.
+JOB = {"proc": None, "args": None, "log": ROOT / "_job.log"}
+LAST_SEEN = {"t": dt.datetime.now()}
+_CACHE = {}
+
+
+def _cached(key, seconds, fn):
+    hit = _CACHE.get(key)
+    if hit and (dt.datetime.now() - hit[0]).total_seconds() < seconds:
+        return hit[1]
+    val = fn()
+    _CACHE[key] = (dt.datetime.now(), val)
+    return val
+
+
+def card_summary():
+    cards = card_folders()
+    if not cards:
+        return {"found": False}
+    if len(cards) > 1:
+        return {"found": False, "message": "Several cards are inserted. Remove all but one."}
+    photos = find_photos(cards[0])
+    per_day = {}
+    for p in photos:
+        day = str(dt.datetime.fromtimestamp(p.stat().st_mtime).date())
+        per_day[day] = per_day.get(day, 0) + 1
+    days = sorted(per_day)
+    return {"found": True, "path": str(cards[0]), "photos": len(photos),
+            "first": days[0] if days else None, "last": days[-1] if days else None,
+            "days": len(days), "per_day": per_day}
+
+
+def runs_summary():
+    runs = sorted((p for p in LIBRARY.glob("*") if (p / "_work" / "state.json").exists()),
+                  key=lambda p: p.stat().st_mtime)
+    out = []
+    for r in runs:
+        st = load_json(W(r) / "state.json", {})
+        n = sum(len(g["photos"]) for g in st.get("groups", []))
+        finished = st.get("finished", False) and not is_paused(r)
+        out.append({"name": r.name, "photos": n, "finished": finished,
+                    "keepers": sum(p.get("final") == "keep" for g in st.get("groups", [])
+                                   for p in g["photos"]) if finished else None,
+                    "reviewed": load_json(W(r) / "feedback.json", {}).get("review_done", False)})
+    return out
+
+
+def job_running():
+    p = JOB["proc"]
+    return p is not None and p.poll() is None
+
+
+def start_job(args):
+    if job_running():
+        return False
+    save_json(PROGRESS, {"status": "starting", "steps": {},
+                         "started": dt.datetime.now().isoformat(timespec="seconds")})
+    env = dict(os.environ)
+    extra = [str(Path.home() / ".local" / "bin"), "/opt/homebrew/bin", "/usr/local/bin",
+             str(Path.home() / ".npm-global" / "bin")]
+    if os.name == "nt":
+        extra = [os.path.expandvars(r"%APPDATA%\npm"), os.path.expandvars(r"%ProgramFiles%\nodejs")]
+    env["PATH"] = os.pathsep.join(extra + [env.get("PATH", "")])
+    kw = {}
+    if os.name == "nt":
+        kw["creationflags"] = 0x08000000                 # no console window
+    else:
+        kw["start_new_session"] = True                   # so Stop can end the agents too
+    logf = open(JOB["log"], "w", encoding="utf-8")
+    JOB["proc"] = subprocess.Popen([sys.executable, str(ROOT / "cull.py"), "go", "--no-review", *args],
+                                   cwd=ROOT, env=env, stdout=logf, stderr=subprocess.STDOUT,
+                                   stdin=subprocess.DEVNULL, **kw)
+    JOB["args"] = args
+    return True
+
+
+def stop_job():
+    p = JOB["proc"]
+    if not job_running():
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+        else:
+            import signal
+            os.killpg(p.pid, signal.SIGTERM)
+    except Exception:
+        p.terminate()
+    progress(status="stopped", message="Stopped. Start again to continue where it stopped.")
+
+
+def job_status():
+    d = load_json(PROGRESS, {})
+    p = JOB["proc"]
+    if p is not None and p.poll() is not None and d.get("status") in ("starting", "running"):
+        tail = ""
+        try:
+            tail = JOB["log"].read_text(encoding="utf-8", errors="replace").strip().splitlines()[-1]
+        except Exception:
+            pass
+        d["status"] = "failed"
+        d["message"] = tail or "The flow stopped unexpectedly."
+    d["running"] = job_running()
+    return d
+
+
+class HomeHandler(ReviewHandler):
+    """The start page. Review pages and their API work as before, for the run being reviewed."""
+    run = None
+
+    def __init__(self, *args, **kw):
+        LAST_SEEN["t"] = dt.datetime.now()
+        http.server.SimpleHTTPRequestHandler.__init__(
+            self, *args, directory=str(W(self.run) if self.run else ROOT / "_none"), **kw)
+
+    def _page(self, name):
+        body = (ROOT / name).read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path in ("/", "/index.html"):
+            self._page("home.html")
+        elif path == "/review":
+            if HomeHandler.run is None:
+                runs = [r for r in runs_summary() if r["finished"]]
+                if runs:
+                    HomeHandler.run = LIBRARY / runs[-1]["name"]
+            if HomeHandler.run is None:
+                self.send_error(404, "No finished run to review yet")
+            else:
+                self._page("review.html")
+        elif path == "/api/home":
+            self._json({"card": _cached("card", 4, card_summary),
+                        "runs": runs_summary(),
+                        "plan": _cached("plan", 20, plan_usage),
+                        "job": job_status(),
+                        "reviewing": HomeHandler.run.name if HomeHandler.run else None})
+        elif path == "/api/icon":
+            body = (ROOT / "icon.png").read_bytes() if (ROOT / "icon.png").exists() else b""
+            self.send_response(200 if body else 404)
+            self.send_header("Content-Type", "image/png")
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == "/api/ping":
+            self._json({"ok": True, "app": "photocull", "v": 2})
+        elif self.run is not None:
+            super().do_GET()
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        path = self.path.split("?")[0]
+        if path in ("/api/start", "/api/stop", "/api/select"):
+            length = int(self.headers.get("Content-Length", 0))
+            payload = json.loads(self.rfile.read(length) or b"{}")
+            if path == "/api/start":
+                args = []
+                if payload.get("from"):
+                    args += ["--from", str(payload["from"])]
+                if payload.get("to"):
+                    args += ["--to", str(payload["to"])]
+                _CACHE.pop("plan", None)
+                self._json({"ok": start_job(args)})
+            elif path == "/api/stop":
+                stop_job()
+                self._json({"ok": True})
+            else:
+                name = str(payload.get("run", ""))
+                run = LIBRARY / name
+                ok = (W(run) / "state.json").exists() and run.parent == LIBRARY
+                if ok:
+                    HomeHandler.run = run
+                self._json({"ok": ok})
+            return
+        if self.run is None:
+            self.send_error(404)
+            return
+        super().do_POST()
+
+
+def cmd_home(a):
+    """Start page: python cull.py home. Used by the PhotoCull app icon."""
+    url = f"http://127.0.0.1:{HOME_PORT}/"
+    try:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", HOME_PORT), HomeHandler)
+    except OSError:                                      # already running: just open it
+        if not a.no_browser:
+            webbrowser.open(url)
+        return
+
+    d = load_json(PROGRESS, {})
+    if d.get("status") not in (None, "idle"):           # an old result: start fresh on the start page
+        save_json(PROGRESS, {"status": "idle"})
+
+    me = Path(__file__).resolve()
+    loaded = me.stat().st_mtime
+
+    def housekeeping():
+        while True:
+            threading.Event().wait(5)
+            if job_running():
+                continue
+            if me.stat().st_mtime != loaded:             # PhotoCull was updated: restart in place
+                server.server_close()
+                os.execv(sys.executable, [sys.executable, str(me), "home", "--no-browser"])
+            if (dt.datetime.now() - LAST_SEEN["t"]).total_seconds() > 45 * 60:
+                os._exit(0)                              # unused for a while: quit
+    threading.Thread(target=housekeeping, daemon=True).start()
+    log(f"PhotoCull start page: {url}")
+    if not a.no_browser:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+# ----------------------------------------------------------- rejudge
+def is_paused(run):
+    """A run whose AI step stopped part-way (plan limit or closed window)."""
+    for f in (W(run) / "batches").glob("*.json"):
+        if f.stem.split("_")[0] in ("batch", "esc"):
+            d = load_json(f, {})
+            if d.get("output") and not (W(run) / d["output"]).exists():
+                return True
+    return False
+
+
+def cmd_rejudge(a):
+    """Redo the AI picks of a run with the current rules, model and sheet style.
+    If the last redo was paused (plan limit), continue it instead of starting over."""
+    run = resolve_run(a.run)
+    if is_paused(run):
+        log(f"Continuing the paused AI step for {run.name}.")
+        a.run, a.redo = run.name, False
+        if cmd_judge(a) != "paused":
+            a.port, a.no_browser = 8765, False
+            cmd_review(a)
+        return
+    st = load_json(W(run) / "state.json", {})
+    # Your reviewed picks from a quality (strong) run become the answer key for cheaper setups.
+    ref_path = W(run) / "reference.json"
+    finals = {p["file"]: p["final"] for sg in st["groups"] for p in sg["photos"] if "final" in p}
+    reviewed = load_json(W(run) / "feedback.json", {}).get("review_done")
+    if finals and st.get("finished") and reviewed:   # only a finished review becomes the answer key
+        save_json(ref_path, {"mode": st.get("mode"), "saved": dt.datetime.now().isoformat(),
+                             "picks": finals,
+                             "one_of": load_json(ref_path, {}).get("one_of", [])})
+        log(f"Saved your reviewed picks ({len(finals)} photos) as the answer key.")
+    photos = [p for sg in st["groups"] for p in sg["photos"]]
+    st["groups"] = build_groups(photos)                 # regroup with the current rules
+    for old in (W(run) / "sheets").glob("*.jpg"):
+        old.unlink()                                    # our own working files only
+    n = make_sheets(run, st["groups"])
+    draft = {}
+    st["finished"] = False
+    st["mode"] = getattr(a, "mode", None) or CONFIG["judge"].get("mode", "tiered")
+    save_json(W(run) / "state.json", st)
+    save_json(W(run) / "review_draft.json", draft)
+    for old in (W(run) / "picks").glob("*.json"):
+        old.unlink()                              # our own working files only
+    make_batches(run, st["groups"])
+    nb = sum(1 for g in st["groups"] if g.get("kind") == "burst")
+    ns = sum(len(g["photos"]) for g in st["groups"] if g.get("kind") == "standalone")
+    log(f"Regrouped {len(photos)} photos: {nb} bursts to compare, {ns} standalone shots to check.")
+    a.run, a.redo = run.name, False
+    if cmd_judge(a) != "paused":
+        a.port, a.no_browser = 8765, False
+        cmd_review(a)
+
+
+# ---------------------------------------------------------------- go
+def cmd_go(a):
+    """The whole flow in one command. Continues an unfinished run instead of copying again."""
+    runs = sorted((p for p in LIBRARY.glob("*") if (p / "_work" / "state.json").exists()),
+                  key=lambda p: p.stat().st_mtime)
+    # Any run that is not finished yet (not only the newest one) is continued first.
+    open_runs = [r for r in runs if not load_json(r / "_work" / "state.json", {}).get("finished")
+                 or is_paused(r)]
+    if open_runs and a.source == "auto" and not (a.date_from or a.date_to):
+        run = open_runs[-1]
+        log(f"Continuing the unfinished run {run.name} (photos already copied).")
+    else:
+        run = cmd_prepare(a)
+    if run is None:
+        return
+    st = load_json(W(run) / "state.json", {})
+    a.run, a.redo = run.name, False
+    if cmd_judge(a) == "paused":
+        return
+    if load_json(W(run) / "state.json", {}).get("finished") and not getattr(a, "no_review", False):
+        a.run, a.port, a.no_browser = run.name, 8765, False
+        cmd_review(a)
+
+
+# ------------------------------------------------------------------ status
+def cmd_status(a):
+    if a.run:
+        run = resolve_run(a.run)
+        st = load_json(W(run) / "state.json", {})
+        undecided = [g["id"] for g in st["groups"] if g["decision"] is None]
+        n = sum(len(g["photos"]) for g in st["groups"])
+        log(f"{run.name}: {n} photos, {len(st['groups'])} scenes, "
+            f"{len(undecided)} undecided, finished={st.get('finished')}")
+        return
+    for p in sorted(LIBRARY.glob("*/_work/state.json")):
+        st = load_json(p, {})
+        log(f"{st['run']}: finished={st.get('finished')}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="PhotoCull")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    date = dt.date.fromisoformat
+    p = sub.add_parser("go"); p.add_argument("source", nargs="?", default="auto")
+    p.add_argument("--from", dest="date_from", type=date)
+    p.add_argument("--to", dest="date_to", type=date)
+    p.add_argument("--batches", type=int)
+    p.add_argument("--agent", choices=["codex", "claude"])
+    p.add_argument("--parallel", type=int, default=CONFIG["judge"]["parallel"])
+    p.add_argument("--mode", choices=["tiered", "strong"])
+    p.add_argument("--no-review", action="store_true", help="used by the start page")
+    p.set_defaults(fn=cmd_go)
+    p = sub.add_parser("prepare"); p.add_argument("source", nargs="?", default="auto")
+    p.add_argument("--from", dest="date_from", type=date)
+    p.add_argument("--to", dest="date_to", type=date)
+    p.add_argument("--batches", type=int)
+    p.set_defaults(fn=cmd_prepare)
+    p = sub.add_parser("judge"); p.add_argument("run", nargs="?", default="latest")
+    p.add_argument("--agent", choices=["codex", "claude"])
+    p.add_argument("--parallel", type=int, default=CONFIG["judge"]["parallel"])
+    p.add_argument("--redo", action="store_true")
+    p.add_argument("--mode", choices=["tiered", "strong"])
+    p.set_defaults(fn=cmd_judge)
+    p = sub.add_parser("rejudge"); p.add_argument("run", nargs="?", default="latest")
+    p.add_argument("--agent", choices=["codex", "claude"])
+    p.add_argument("--parallel", type=int, default=CONFIG["judge"]["parallel"])
+    p.add_argument("--mode", choices=["tiered", "strong"])
+    p.set_defaults(fn=cmd_rejudge)
+    p = sub.add_parser("merge"); p.add_argument("run", nargs="?", default="latest")
+    p.set_defaults(fn=lambda a: merge_picks(resolve_run(a.run)))
+    p = sub.add_parser("review"); p.add_argument("run", nargs="?", default="latest")
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--no-browser", action="store_true")
+    p.set_defaults(fn=cmd_review)
+    p = sub.add_parser("learn"); p.add_argument("run")
+    p.add_argument("groups", nargs="+")
+    p.set_defaults(fn=cmd_learn)
+    p = sub.add_parser("home"); p.add_argument("--no-browser", action="store_true")
+    p.set_defaults(fn=cmd_home)
+    p = sub.add_parser("status"); p.add_argument("run", nargs="?")
+    p.set_defaults(fn=cmd_status)
+    a = ap.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

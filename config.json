@@ -1,0 +1,72 @@
+{
+  "library_dir": "Library",
+  "workers": null,
+  "grouping": {
+    "max_gap_seconds": 60,
+    "max_group_size": 12,
+    "standalone_per_sheet": 12
+  },
+  "thresholds": {
+    "black_frame": 0.85,
+    "too_dark_mean": 6,
+    "blown_frame": 0.85,
+    "blur_reject": 25,
+    "blur_check": 80,
+    "blur_vs_best": 0.35
+  },
+  "judge": {
+    "agent": "codex",
+    "parallel": 6,
+    "max_groups_per_batch": 5,
+    "tiers": {
+      "codex": {
+        "first": {
+          "model": "gpt-6.2-sol",
+          "effort": "medium"
+        },
+        "escalate": {
+          "model": "gpt-6.3-astra",
+          "effort": "high"
+        }
+      },
+      "claude": {
+        "first": {
+          "model": "sonnet"
+        },
+        "escalate": {
+          "model": "opus"
+        }
+      }
+    },
+    "commands": {
+      "codex": [
+        "codex",
+        "exec",
+        "--sandbox",
+        "read-only",
+        "--skip-git-repo-check",
+        "-m",
+        "{model}",
+        "-c",
+        "model_reasoning_effort={effort}",
+        "--output-last-message",
+        "{answer}",
+        "--image",
+        "{images}",
+        "--",
+        "{prompt}"
+      ],
+      "claude": [
+        "claude",
+        "-p",
+        "{prompt}",
+        "--model",
+        "{model}",
+        "--allowedTools",
+        "Read"
+      ]
+    },
+    "fast_burst_seconds": 3,
+    "mode": "strong"
+  }
+}

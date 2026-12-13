@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PhotoCull review</title>
+<style>
+  :root {
+    --bg: #141414; --panel: #1d1d1d; --line: #2c2c2c; --text: #ececec; --muted: #9a9a9a;
+    --keep: #4cc38a; --maybe: #8a8a8a; --reject: #e5675f; --accent: #f0c05a;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.45 "Segoe UI", system-ui, -apple-system, sans-serif; }
+  header { position: sticky; top: 0; z-index: 5; background: rgba(20,20,20,.96);
+           border-bottom: 1px solid var(--line); padding: 12px 20px;
+           display: flex; align-items: center; gap: 18px; flex-wrap: wrap; }
+  h1 { font-size: 16px; font-weight: 600; margin: 0; }
+  .counts { display: flex; gap: 14px; color: var(--muted); }
+  .counts b { color: var(--text); font-weight: 600; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; }
+  .tabs { display: flex; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .tabs button { background: none; border: 0; color: var(--muted); padding: 7px 14px; cursor: pointer; font: inherit; }
+  .tabs button.on { background: #2e2e2e; color: var(--text); }
+  .spacer { flex: 1; }
+  .btn { background: var(--keep); color: #0d2a1c; border: 0; border-radius: 8px; padding: 8px 18px;
+         font: inherit; font-weight: 600; cursor: pointer; }
+  .btn.ghost { background: none; color: var(--text); border: 1px solid var(--line); font-weight: 400; }
+  .hint { color: var(--muted); font-size: 12px; padding: 10px 20px 0; }
+  main { padding: 12px 20px 60px; display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-start; }
+  .scene { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px; }
+  .scene-head { display: flex; gap: 10px; align-items: baseline; color: var(--muted); font-size: 12px; margin-bottom: 8px; }
+  .scene-head b { color: var(--text); font-size: 13px; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-start; }
+  .tile { position: relative; border-radius: 6px; overflow: hidden; background: #000; cursor: zoom-in;
+          outline: 3px solid transparent; outline-offset: -3px; transition: opacity .15s; }
+  .tile img { display: block; height: 200px; width: auto; }
+  .tile.keep { outline-color: var(--keep); }
+  .tile.maybe img { opacity: .5; }
+  .tile.reject img { opacity: .35; }
+  .tile.small img { height: 96px; }
+  .tile:hover img { opacity: 1; }
+  .toggle { position: absolute; top: 8px; right: 8px; width: 30px; height: 30px; border-radius: 50%;
+            border: 2px solid rgba(255,255,255,.85); background: rgba(0,0,0,.45); cursor: pointer;
+            display: grid; place-items: center; color: #fff; font-size: 16px; padding: 0; }
+  .tile.keep .toggle { background: var(--keep); border-color: var(--keep); color: #0d2a1c; }
+  .tag { position: absolute; left: 0; right: 0; bottom: 0; padding: 4px 8px; font-size: 11px;
+         background: linear-gradient(transparent, rgba(0,0,0,.85)); color: #ddd; }
+  .tag.r { color: #ffb4ae; }
+  .letter { position: absolute; top: 6px; left: 6px; min-width: 24px; height: 24px; padding: 0 6px;
+            border-radius: 6px; background: rgba(0,0,0,.72); color: #fff; font-weight: 700; font-size: 14px;
+            display: grid; place-items: center; }
+  .tile.keep .letter { background: var(--keep); color: #0d2a1c; }
+  .tile.small .letter { top: auto; bottom: 6px; }
+  .refbadge { position: absolute; bottom: 26px; left: 8px; padding: 2px 8px; border-radius: 6px;
+              font-size: 11px; font-weight: 600; background: var(--accent); color: #2b2003; }
+  .note { margin-top: 8px; font-size: 12px; }
+  .note button { background: none; border: 0; color: var(--muted); cursor: pointer; font: inherit; padding: 0; }
+  .note button:hover { color: var(--text); }
+  .note .txt { color: var(--accent); }
+  .note input, #lbNoteInput { width: 100%; background: #111; color: var(--text); border: 1px solid var(--line);
+                border-radius: 6px; padding: 6px 8px; font: inherit; font-size: 12px; }
+  .empty { color: var(--muted); padding: 40px 0; text-align: center; width: 100%; }
+  /* lightbox */
+  #lb { position: fixed; inset: 0; background: rgba(0,0,0,.94); display: none; z-index: 20;
+        align-items: center; justify-content: center; flex-direction: column; }
+  #lb.on { display: flex; }
+  #lbFrame { position: relative; border: 6px solid transparent; border-radius: 8px; line-height: 0;
+             transition: border-color .12s; }
+  #lbFrame img { max-width: 92vw; max-height: 74vh; border-radius: 3px; }
+  #lbFrame.keep { border-color: var(--keep); }
+  #lbFrame.maybe { border-color: #6b6b6b; }
+  #lbFrame.reject { border-color: var(--reject); }
+  #lbPill { position: absolute; top: 14px; left: 14px; padding: 6px 14px; border-radius: 8px; line-height: 1.2;
+            font-size: 18px; font-weight: 700; letter-spacing: .04em; }
+  #lbFrame.keep #lbPill { background: var(--keep); color: #0d2a1c; }
+  #lbFrame.maybe #lbPill { background: rgba(30,30,30,.85); color: #ddd; border: 1px solid #777; }
+  #lbFrame.reject #lbPill { background: var(--reject); color: #2b0b09; }
+  #lb .bar { display: flex; gap: 12px; align-items: center; margin-top: 14px; color: var(--muted); }
+  #lb .bar .state { min-width: 90px; text-align: center; font-weight: 600; }
+  .k { border: 1px solid #555; border-radius: 4px; padding: 0 5px; font-size: 11px; color: #ccc; }
+  /* modal */
+  #modal { position: fixed; inset: 0; background: rgba(0,0,0,.7); display: none; z-index: 30;
+           align-items: center; justify-content: center; }
+  #modal.on { display: flex; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 24px;
+          width: min(520px, 92vw); }
+  .card h2 { margin: 0 0 10px; font-size: 18px; }
+  .card p { color: var(--muted); margin: 8px 0; }
+  .card .actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }
+  code { background: #111; padding: 2px 6px; border-radius: 4px; font-size: 12px; word-break: break-all; }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title">PhotoCull</h1>
+  <div class="counts">
+    <span><span class="dot" style="background:var(--keep)"></span><b id="nKeep">0</b> keepers</span>
+    <span><span class="dot" style="background:var(--maybe)"></span><b id="nMaybe">0</b> not kept</span>
+    <span><span class="dot" style="background:var(--reject)"></span><b id="nReject">0</b> unusable</span>
+  </div>
+  <div class="tabs" id="tabs">
+    <button data-v="bursts" class="on">AI choices</button>
+    <button data-v="keepers">All keepers</button>
+    <button data-v="rejects">Unusable</button>
+    <button data-v="diff" id="diffTab" style="display:none">Differences</button>
+  </div>
+  <div class="spacer"></div>
+  <span id="saved" style="color:var(--muted);font-size:12px"></span>
+  <a class="btn ghost" id="homeLink" href="/" style="display:none; text-decoration:none;">Start page</a>
+  <button class="btn ghost" onclick="fetch('/api/open',{method:'POST'})">Open Keepers folder</button>
+  <button class="btn" id="doneBtn">Done reviewing</button>
+</header>
+<div class="hint" id="hint"></div>
+<main id="main"></main>
+
+<div id="lb">
+  <div id="lbFrame"><img id="lbImg" alt=""><div id="lbPill"></div></div>
+  <div id="lbNote" style="color:var(--muted);font-size:13px;margin-top:10px;max-width:90vw;text-align:center"></div>
+  <div style="width:min(640px,90vw);margin-top:8px"><input id="lbNoteInput" placeholder="Your note for this burst (why you kept or swapped)"></div>
+  <div class="bar">
+    <button class="btn ghost" id="lbPrev">&larr;</button>
+    <span id="lbName"></span>
+    <span class="state" id="lbState"></span>
+    <button class="btn" id="lbToggle">Keep</button>
+    <button class="btn ghost" id="lbNext">&rarr;</button>
+    <button class="btn ghost" id="lbClose">Close</button>
+  </div>
+</div>
+
+<div id="modal"><div class="card" id="modalCard"></div></div>
+
+<script>
+let data = null, view = "bursts", flat = [], lbIndex = -1, saveTimer = null;
+const $ = id => document.getElementById(id);
+
+async function load() {
+  if (location.pathname === "/review") document.getElementById("homeLink").style.display = "";
+  data = await (await fetch("/api/data")).json();
+  $("title").textContent = "PhotoCull: " + data.run;
+  if (data.review_done) markDone();
+  if (data.groups.some(g => g.photos.some(p => p.ref))) $("diffTab").style.display = "";
+  render();
+}
+
+function counts() {
+  const c = { keep: 0, maybe: 0, reject: 0 };
+  data.groups.forEach(g => g.photos.forEach(p => c[p.status]++));
+  $("nKeep").textContent = c.keep; $("nMaybe").textContent = c.maybe; $("nReject").textContent = c.reject;
+  return c;
+}
+
+function visibleGroups() {
+  // Display only: each standalone shot gets its own box, and every box is placed in the order
+  // the photos were taken. The data and folders are unchanged.
+  const boxes = [];
+  for (const x of rawGroups()) {
+    if (x.g.kind === "standalone") x.photos.forEach(p => boxes.push({ g: x.g, photos: [p], single: true }));
+    else boxes.push(x);
+  }
+  const t = x => x.photos.reduce((m, p) => (p.time < m ? p.time : m), x.photos[0].time);
+  return boxes.sort((a, b) => (t(a) < t(b) ? -1 : t(a) > t(b) ? 1 : 0));
+}
+
+function rawGroups() {
+  if (view === "diff") return data.groups
+    .filter(g => g.photos.some(differs))
+    .map(g => ({ g, photos: g.photos }));
+  if (view === "bursts") return data.groups          // every photo the AI judged, in A, B, C order
+    .map(g => ({ g, photos: g.photos }))
+    .filter(x => x.photos.length > 1 || x.g.kind === "standalone");
+  if (view === "rejects") return data.groups
+    .map(g => ({ g, photos: g.photos.filter(p => p.status === "reject") }))
+    .filter(x => x.photos.length);
+  // all keepers: every kept photo, nothing else
+  return data.groups
+    .filter(g => g.photos.some(p => p.status === "keep"))
+    .map(g => ({ g, photos: g.photos.filter(p => p.status === "keep") }));
+}
+
+const HINTS = {
+  bursts: "Every photo the AI judged: bursts, then standalone shots. Green = kept, faded = not kept. Click the circle to change it.",
+  keepers: "Everything that will be uploaded. Click the circle to drop a photo.",
+  rejects: "Frames the AI agreed are unusable. Click the circle to keep one anyway.",
+  diff: "Where this run differs from your reviewed picks. The yellow label shows what you chose.",
+};
+
+function render() {
+  counts();
+  $("hint").innerHTML = HINTS[view] + ' Click a photo to see it large (<span class="k">K</span> keep/drop, <span class="k">&larr;</span> <span class="k">&rarr;</span> browse).';
+  const main = $("main"); main.innerHTML = ""; flat = [];
+  const groups = visibleGroups();
+  if (!groups.length) {
+    main.innerHTML = `<div class="empty">${view === "rejects" ? "No unusable photos." : view === "diff" ? "No differences from your reviewed picks." : "Nothing to show."}</div>`;
+    return;
+  }
+  groups.forEach(({ g, photos, single }) => {
+    const s = document.createElement("section"); s.className = "scene";
+    const nAlt = photos.filter(p => p.status !== "keep").length;
+    s.innerHTML = `<div class="scene-head"><b>${g.kind === "standalone" ? "Standalone" : g.id}</b><span>${photos[0].time.slice(11, 16)}</span>
+      <span>${g.kind === "standalone"
+        ? "judged on its own"
+        : `${g.photos.length} photo${g.photos.length > 1 ? "s" : ""}`}</span>
+      ${g.note && !single ? `<span>· ${esc(g.note)}</span>` : ""}
+      ${!g.judged ? `<span style="color:var(--accent)">· not judged by the agent yet</span>` : ""}</div>`;
+    const row = document.createElement("div"); row.className = "row";
+    photos.forEach(p => {
+      p.note = g.note;
+      p.noteKey = single ? p.file : g.id;
+      p.where = single ? "Standalone" : `${g.id} · ${p.label}`;
+      const i = flat.push(p) - 1;
+      const small = (view === "bursts" || view === "diff") && p.status !== "keep" && g.kind !== "standalone" && !differs(p);
+      const t = document.createElement("div");
+      t.className = `tile ${p.status}${small ? " small" : ""}`;
+      t.innerHTML = `<img loading="lazy" src="/${p.preview}" alt="${p.file}">
+        ${single ? "" : `<div class="letter">${p.label}</div>`}
+        <button class="toggle" title="Keep / drop">${p.status === "keep" ? "&#10003;" : ""}</button>
+        ${differs(p) ? `<div class="refbadge">${refText(p)}</div>` : ""}
+        ${p.status === "reject" ? `<div class="tag r">${esc(p.reason || "Rejected")}</div>`
+          : (!small ? `<div class="tag">${p.file}</div>` : "")}`;
+      t.querySelector(".toggle").onclick = e => { e.stopPropagation(); toggle(p); };
+      t.onclick = () => openLb(i);
+      row.appendChild(t);
+    });
+    s.appendChild(row);
+    s.appendChild(noteRow(single ? photos[0].file : g.id));
+    main.appendChild(s);
+  });
+}
+
+function noteRow(key) {
+  const d = document.createElement("div"); d.className = "note";
+  const show = () => {
+    const t = (data.comments || {})[key];
+    d.innerHTML = t ? `<button title="Edit your note"><span class="txt">Your note: ${esc(t)}</span></button>`
+                    : `<button>+ Add a note (why you kept or swapped)</button>`;
+    d.querySelector("button").onclick = edit;
+  };
+  const edit = () => {
+    d.innerHTML = `<input placeholder="e.g. B has the better moment, A's sharpness doesn't matter here">`;
+    const i = d.querySelector("input"); i.value = (data.comments || {})[key] || ""; i.focus();
+    const done = async () => { await saveComment(key, i.value); show(); };
+    i.onkeydown = e => { if (e.key === "Enter") i.blur(); if (e.key === "Escape") { i.value = (data.comments || {})[key] || ""; i.blur(); } };
+    i.onblur = done;
+  };
+  show();
+  return d;
+}
+
+async function saveComment(key, text) {
+  data.comments = data.comments || {};
+  if (text.trim()) data.comments[key] = text.trim(); else delete data.comments[key];
+  $("saved").textContent = "Saving…";
+  const ok = await post("/api/comment", { key, text });
+  $("saved").textContent = ok ? "Saved" : "";
+}
+
+async function post(url, body) {
+  // Never claim "Saved" unless the server confirmed it.
+  try {
+    const r = await fetch(url, { method: "POST", body: JSON.stringify(body) });
+    if (r.ok) return true;
+  } catch (e) {}
+  modal(`<h2>Not saved</h2>
+    <p>The review page lost contact with PhotoCull, or PhotoCull was updated while this page was open.</p>
+    <p>Close the PhotoCull window, double-click <b>Review photos</b>, and redo your last change.</p>
+    <div class="actions"><button class="btn" onclick="closeModal()">OK</button></div>`);
+  return false;
+}
+
+function differs(p) {
+  if (p.ref === "either") {                 // close call: fine when the right number of the set is kept
+    const g = data.groups.find(g => g.photos.includes(p));
+    const kept = g.photos.filter(q => q.refset === p.refset && q.status === "keep").length;
+    return kept !== p.refkeep;
+  }
+  return p.ref && ((p.ref === "keep") !== (p.status === "keep"));
+}
+function refText(p) {
+  return p.ref === "either" ? `Close call: keep ${p.refkeep} of these` : p.ref === "keep" ? "You kept this" : "You dropped this";
+}
+
+function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+
+function toggle(p) {
+  p.status = p.status === "keep" ? (p.tech ? "reject" : "maybe") : "keep";
+  scheduleSave();
+  if ($("lb").classList.contains("on")) updateLb(); else render();
+}
+
+function decisions() {
+  const d = {}; data.groups.forEach(g => g.photos.forEach(p => d[p.file] = p.status)); return d;
+}
+
+function scheduleSave() {
+  $("saved").textContent = "Saving…";
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(async () => {
+    const ok = await post("/api/save", { decisions: decisions() });
+    $("saved").textContent = ok ? "Saved" : "";
+  }, 400);
+}
+
+/* lightbox */
+function openLb(i) { lbIndex = i; $("lb").classList.add("on"); updateLb(); }
+function closeLb() { $("lb").classList.remove("on"); render(); }
+function updateLb() {
+  const p = flat[lbIndex]; if (!p) return;
+  $("lbImg").src = "/" + p.preview;
+  $("lbName").innerHTML = `<b style="color:var(--text);font-size:15px">${p.where}</b> · ${p.file} · ${p.time.slice(11, 19)} · ${lbIndex + 1}/${flat.length}`;
+  const label = { keep: "Kept", maybe: "Not kept", reject: "Unusable" }[p.status];
+  $("lbState").textContent = label;
+  $("lbState").style.color = `var(--${p.status})`;
+  $("lbFrame").className = p.status;
+  $("lbPill").textContent = { keep: "KEPT", maybe: "NOT KEPT", reject: "UNUSABLE" }[p.status];
+  $("lbToggle").textContent = p.status === "keep" ? "Drop" : "Keep";
+  $("lbToggle").classList.toggle("ghost", p.status === "keep");   // green only when it means "Keep"
+  const yours = differs(p) ? ` · <b style="color:var(--accent)">${refText(p)}</b>` : "";
+  $("lbNote").innerHTML = (p.note ? "AI: " + esc(p.note) : "") + yours;
+  const ni = $("lbNoteInput");
+  ni.value = (data.comments || {})[p.noteKey] || "";
+  ni.dataset.key = p.noteKey;
+  ni.placeholder = p.noteKey === p.file ? "Your note for this photo" : "Your note for this burst (why you kept or swapped)";
+  counts();
+}
+function step(d) { lbIndex = Math.max(0, Math.min(flat.length - 1, lbIndex + d)); updateLb(); }
+$("lbPrev").onclick = () => step(-1); $("lbNext").onclick = () => step(1);
+$("lbClose").onclick = closeLb;
+$("lbNoteInput").onchange = e => saveComment(e.target.dataset.key, e.target.value); $("lbToggle").onclick = () => toggle(flat[lbIndex]);
+$("lb").onclick = e => { if (e.target.id === "lb") closeLb(); };
+document.addEventListener("keydown", e => {
+  if (!$("lb").classList.contains("on")) return;
+  if (e.target.tagName === "INPUT") { if (e.key === "Escape" || e.key === "Enter") e.target.blur(); return; }
+  if (e.key === "Escape") closeLb();
+  else if (e.key === "ArrowRight") step(1);
+  else if (e.key === "ArrowLeft") step(-1);
+  else if (e.key.toLowerCase() === "k" || e.key === " ") { e.preventDefault(); toggle(flat[lbIndex]); }
+});
+
+/* tabs */
+$("tabs").onclick = e => {
+  const b = e.target.closest("button"); if (!b) return;
+  view = b.dataset.v;
+  [...$("tabs").children].forEach(x => x.classList.toggle("on", x === b));
+  render();
+};
+
+function markDone() {
+  $("doneBtn").textContent = "Review done \u2713";
+  $("doneBtn").classList.add("ghost");
+}
+$("doneBtn").onclick = async () => {
+  clearTimeout(saveTimer);
+  let r;
+  try {
+    const resp = await fetch("/api/done", { method: "POST", body: JSON.stringify({ decisions: decisions() }) });
+    if (!resp.ok) throw new Error();
+    r = await resp.json();
+  } catch (e) { return post("/api/does-not-exist", {}); }   // shows the "Not saved" message
+  markDone();
+  modal(`<h2>Review saved</h2>
+    <p>You changed <b>${r.changed}</b> of ${r.photos} photos, so you agreed with the AI on <b>${Math.round(r.agreement * 100)}%</b>.</p>
+    <p>Everything you didn't touch now counts as "agreed". To fine-tune, tell Claude or Codex: <b>check my review</b>.</p>
+    <div class="actions"><button class="btn" onclick="closeModal()">Close</button></div>`);
+};
+
+function modal(html) { $("modalCard").innerHTML = html; $("modal").classList.add("on"); }
+function closeModal() { $("modal").classList.remove("on"); }
+
+load();
+</script>
+</body>
+</html>

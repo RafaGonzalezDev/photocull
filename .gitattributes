@@ -1,0 +1,9 @@
+* text=auto
+*.bat text eol=crlf
+*.command text eol=lf
+PhotoCull.app/Contents/MacOS/* text eol=lf
+*.jpg binary
+*.png binary
+*.ico binary
+*.icns binary
+*.lnk binary

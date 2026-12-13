@@ -1,0 +1,92 @@
+# PhotoCull: instructions for the agent
+
+Søren's first-pass cull for his Fujifilm X100V photos: copy the photos off the SD card, drop the useless frames, keep the best frame of each burst, and put the result in a folder. His own artistic selection and the Google Photos upload happen afterwards, by him.
+
+His routine: put the card in, start the flow, take the Keepers folder, upload, format the card in the camera. So every run is a fresh batch.
+
+The workflow is `cull.py`. Run it with the project's Python: `.venv\Scripts\python.exe cull.py ...` (Windows) or `.venv/bin/python cull.py ...` (macOS). If `.venv` does not exist, run the setup first.
+
+## What Søren will say, and what to do
+
+| He says | You run |
+|---|---|
+| "cull" / "cull the new photos" | `python cull.py go` (finds the SD card by itself; continues an unfinished run) |
+| "cull D:" or a path | `python cull.py go <path>` |
+| "cull only 2026-04-03" | `python cull.py go --from 2026-04-03 --to 2026-04-03` |
+| "let me look through it" / "review" | start the review page (see below) |
+| "redo the picks" (after a rule change) | `python cull.py rejudge latest` (no copying; then opens the review page) |
+
+`go` copies the photos into `Library/<dates>/_work/`, sets aside unusable frames, groups bursts, has the AI pick per burst, and writes `Keepers/`, `Not kept/` (good shots that lost to a better one) and `Unusable/` (black, blown out, blurry) in the run folder. Then it opens the review page, where every change updates the folders at once.
+
+When it is done, reply in 2 or 3 short lines: how many photos, how many keepers, where the Keepers folder is.
+
+**Review page:** the review server keeps running until closed, so never run it in the foreground from an agent. On Windows: `start "PhotoCull review" .venv\Scripts\python.exe cull.py review latest`. On macOS run it in the background. Søren can also double-click `Review photos`.
+
+## Rules
+
+- Never write to, rename or delete anything on the SD card.
+- Never delete anything in `Library/`.
+- Do not use git in this folder.
+- Keep replies short. Søren wants the result, not a running commentary.
+
+## Judging (the AI step, two tiers)
+
+1. **Step 1:** a fast model (`tiers.codex.first` in `config.json`, now GPT-6.2 Sol) judges every group and marks each answer `"sure": true/false`.
+   Standalone shots (no other photo within 60 s) are checked in sheets of 12: keep each unless it is clearly a failed or accidental shot.
+2. **Step 2:** close calls are re-judged by the strong model: bursts marked not sure, fast bursts (≤ 3 s) where step 1 kept one frame, and every standalone shot step 1 wants to drop (`tiers.codex.escalate`, now GPT-6.3 Astra, high effort). Its answer wins. If step 2 fails, the step 1 answer stands.
+
+Agents run headless (`codex exec`, read-only), 4 at a time, 5 groups per batch, with the contact sheets attached and a task file (`_work/batches/*.task.md`) that includes `taste.md`. Answers go to `_work/picks/batch_N.json` and `esc_N.json`; logs to `_work/batches/*.log`.
+
+- If a batch fails, read its log. If a model name or Codex flag changed, fix `config.json`. As a last resort, judge it yourself and write the JSON answer to the picks file, then run `python cull.py merge latest`.
+- To judge with Claude Code instead, set `"agent": "claude"`.
+
+## Tuning cost against quality
+
+1. Quality run (`--mode strong`, the "Test run - 2 April" shortcut): the strong model judges everything. Søren reviews it carefully.
+2. "Redo AI picks" (default `tiered` mode) saves his reviewed picks as the answer key (`_work/reference.json`), reruns with the cheaper setup, and prints how often it agrees ("agrees on 96% … N lost, M extra"). The review page shows the differences under "Differences".
+3. Change one thing at a time (sheet size, what counts as a close call, model, reasoning level) and compare again. "Lost" photos matter most.
+
+## "Check my review"
+
+Søren reviews a run and presses "Done reviewing". Read `Library/<run>/_work/feedback.json`:
+- `review_done`: only when true does an untouched photo mean "agreed".
+- `agreement`, `photos_you_changed`, and `by_model` (groups and changes per model: tells whether the fast or the strong model needs work).
+- Changes WITHOUT a note are usually his personal final selection (photos he simply doesn't want to back up), not a mistake by the AI. Learn only from changes that have a note, unless he says otherwise.
+- `changes`: every group he changed or wrote a note on (`your_notes`: his own reasons, the most valuable signal), with the AI's pick, note, whether it was sure, which model decided, and the contact sheet (`_work/<sheet>`, large version in `_work/sheets_hd/` when it exists). Look at those sheets and work out the pattern behind his changes.
+
+Then report briefly (a short table), and make one change at a time in `taste.md` or `config.json`. Test it with "Redo AI picks", which compares the new picks with his reviewed ones.
+
+## Learning from corrections
+
+When Søren says a pick was wrong ("that one should have been kept", "it kept too many near-duplicates"):
+
+1. Write it as one short general rule under "Learned from Søren's corrections" in `taste.md`, with the date. Never name group ids or photos there: the AI would see the answer for that day, and the score would be fake. Specific cases belong in `examples/` instead.
+2. If it is technical (blur rejects too strict or loose, bursts split or merged wrongly), adjust `thresholds` or `grouping` in `config.json` instead, and say which value you changed.
+3. Never write rules about colours or editing. His colour recipe is intentional.
+4. Prefer examples over new rules. After a finished review, turn a few telling bursts into examples:
+   `python cull.py learn <run> G015 G027 ...` (uses his reviewed picks, plus his note on that burst if any).
+   Every AI request then carries them as 1-2 extra images. Agreement is measured only on the photos that
+   are not examples, so it stays a fair test. Keep about 8-12 examples in total, varied, not all from one day.
+
+## Setup (first time on a machine)
+
+Windows: nothing to do. `Cull photos.bat` sets up Python, installs Codex and signs in on first use.
+
+macOS: run `chmod +x "Cull photos.command" "Review photos.command" "Redo AI picks.command"` once (files copied from Windows lose the permission to run), then Søren double-clicks `Cull photos.command`; it sets up Python, installs Codex and signs in by itself.
+
+## Files
+
+- `cull.py`: the workflow. `config.json`: thresholds, grouping, judge command.
+- `taste.md`: the picking rules. `review.html`: the optional review page.
+- `examples/`: Søren's reviewed bursts shown to the AI (`examples.json` plus sheets). Outside `Library` on purpose, so it survives deleting runs and moves to the Mac with the folder.
+- `Library/<run>/`: `Keepers/`, `Not kept/`, `Unusable/`, and `_work/` with the working files (`originals/`, `previews/`, `sheets/`, `batches/`, `picks/`, `state.json`, `results.csv`). Søren deletes the whole run folder after uploading.
+
+## Start page
+
+- `PhotoCull.lnk` (Windows, runs `.venv\Scripts\pythonw.exe cull.py home`) and `PhotoCull.app` (Mac) open a start page at http://127.0.0.1:8770. It starts `cull.py go --no-review` in the background, shows progress from `_progress.json`, and serves the review at /review. It restarts itself when `cull.py` changes and quits after 45 idle minutes. The job log is `_job.log`.
+
+## Repository
+
+This folder is the private GitHub repo `kos277/photocull`; the PC and the Mac each have a clone (GitHub Desktop).
+`Library/`, `.venv/`, logs, `.signed_in` and `examples/_combined_*.jpg` are ignored. Commit code and profile changes
+(`taste.md`, `examples/`) so the other machine gets them with a pull.

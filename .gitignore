@@ -1,0 +1,13 @@
+# Your photos and runs stay on your computer
+Library/
+# Per-machine setup, sign-in and logs
+.venv/
+__pycache__/
+.signed_in
+_progress.json
+_job.log
+_home.log
+*.tmp
+.DS_Store
+# Rebuilt automatically from the example sheets
+examples/_combined_*.jpg
