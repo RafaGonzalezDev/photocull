@@ -44,8 +44,6 @@ After that it works like on the PC. Your picking profile (`taste.md` and the `ex
 
 ## Keeping PC and Mac the same (GitHub)
 
-This folder is the GitHub repository `kos277/photocull` (private). Your photos (`Library`) never go to GitHub.
-
-- **Get the newest version:** open GitHub Desktop, choose `photocull`, click **Fetch origin**, then **Pull origin**.
-- **After a review that taught the profile something** (new rules in `taste.md` or new examples): GitHub Desktop
-  shows the changed files. Write a short summary, click **Commit**, then **Push origin**. Or ask Claude to do it.
+This folder is the private GitHub repository `kos277/photocull`. Your photos (`Library`) never go to GitHub.
+Claude keeps the machines in sync: say "sync PhotoCull" on the machine you are using, and Claude brings it up to
+date from GitHub, and pushes anything new from that machine (such as profile changes after a review).

@@ -90,6 +90,8 @@ macOS: Søren opens `PhotoCull.app` (or `Cull photos.command`); the first time i
 
 ## Repository
 
-This folder is the private GitHub repo `kos277/photocull`; the PC and the Mac each have a clone (GitHub Desktop).
-`Library/`, `.venv/`, logs, `.signed_in` and `examples/_combined_*.jpg` are ignored. Commit code and profile changes
-(`taste.md`, `examples/`) so the other machine gets them with a pull.
+This folder is the private GitHub repo `kos277/photocull`. The PC (`C:\Users\soren\Pictures\PhotoCull`) and the
+Mac (`~/Pictures/PhotoCull`) each hold a working copy with a `.git` folder; Søren does not run git himself (no
+GitHub Desktop). When he says "sync PhotoCull", the agent does it: push what changed on that machine (code,
+`taste.md`, `examples/`), then bring the machine up to date with `main`. Never commit `Library/`, `.venv/`, logs,
+`.signed_in` or `examples/_combined_*.jpg` (all ignored). On Windows keep `core.filemode=false`.
