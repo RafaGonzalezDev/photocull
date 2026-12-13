@@ -1596,6 +1596,8 @@ def cmd_status(a):
 
 
 def main():
+    if sys.stdout is None:                               # started without a console (pythonw, the shortcut)
+        sys.stdout = sys.stderr = open(ROOT / "_home.log", "a", encoding="utf-8", buffering=1)
     ap = argparse.ArgumentParser(description="PhotoCull")
     sub = ap.add_subparsers(dest="cmd", required=True)
     date = dt.date.fromisoformat
