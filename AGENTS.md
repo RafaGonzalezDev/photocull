@@ -4,6 +4,8 @@ Søren's first-pass cull for his Fujifilm X100V photos: copy the photos off the 
 
 His routine: put the card in, start the flow, take the Keepers folder, upload, format the card in the camera. So every run is a fresh batch.
 
+**Read `NOTES.md` first:** Søren's working preferences, the decisions made so far and why, results, and open items.
+
 The workflow is `cull.py`. Run it with the project's Python: `.venv\Scripts\python.exe cull.py ...` (Windows) or `.venv/bin/python cull.py ...` (macOS). If `.venv` does not exist, run the setup first.
 
 ## What Søren will say, and what to do
@@ -69,7 +71,7 @@ When Søren says a pick was wrong ("that one should have been kept", "it kept to
 4. Prefer examples over new rules. After a finished review, turn a few telling bursts into examples:
    `python cull.py learn <run> G015 G027 ...` (uses his reviewed picks, plus his note on that burst if any).
    Every AI request then carries them as 1-2 extra images. Agreement is measured only on the photos that
-   are not examples, so it stays a fair test. Keep about 8-12 examples in total, varied, not all from one day.
+   are not examples, so it stays a fair test. Keep about 15-20 examples in total, varied, not all from one day; replace rather than add.
 
 ## Setup (first time on a machine)
 
