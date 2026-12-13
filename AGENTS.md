@@ -26,10 +26,13 @@ When it is done, reply in 2 or 3 short lines: how many photos, how many keepers,
 
 - Never write to, rename or delete anything on the SD card.
 - Never delete anything in `Library/`.
-- Do not use git in this folder.
+- This folder is a git repo (see Repository). Never commit `Library/` or any photos; commit code and profile changes only.
 - Keep replies short. Søren wants the result, not a running commentary.
 
-## Judging (the AI step, two tiers)
+## Judging (the AI step)
+
+Current setting: `judge.mode` is `"strong"` in `config.json`: GPT-6.3 Astra (high) judges every group, with HD sheets
+and the examples attached. The cheaper two-tier mode below is kept for later cost tuning (`"tiered"`).
 
 1. **Step 1:** a fast model (`tiers.codex.first` in `config.json`, now GPT-6.2 Sol) judges every group and marks each answer `"sure": true/false`.
    Standalone shots (no other photo within 60 s) are checked in sheets of 12: keep each unless it is clearly a failed or accidental shot.
@@ -42,7 +45,7 @@ Agents run headless (`codex exec`, read-only), 4 at a time, 5 groups per batch, 
 
 ## Tuning cost against quality
 
-1. Quality run (`--mode strong`, the "Test run - 2 April" shortcut): the strong model judges everything. Søren reviews it carefully.
+1. Quality run (`--mode strong`, the current default): the strong model judges everything. Søren reviews it carefully.
 2. "Redo AI picks" (default `tiered` mode) saves his reviewed picks as the answer key (`_work/reference.json`), reruns with the cheaper setup, and prints how often it agrees ("agrees on 96% … N lost, M extra"). The review page shows the differences under "Differences".
 3. Change one thing at a time (sheet size, what counts as a close call, model, reasoning level) and compare again. "Lost" photos matter most.
 
@@ -72,7 +75,7 @@ When Søren says a pick was wrong ("that one should have been kept", "it kept to
 
 Windows: nothing to do. `Cull photos.bat` sets up Python, installs Codex and signs in on first use.
 
-macOS: run `chmod +x "Cull photos.command" "Review photos.command" "Redo AI picks.command"` once (files copied from Windows lose the permission to run), then Søren double-clicks `Cull photos.command`; it sets up Python, installs Codex and signs in by itself.
+macOS: Søren opens `PhotoCull.app` (or `Cull photos.command`); the first time it sets up Python with uv and installs OpenAI's Codex package into `~/.local`, with no Xcode or developer tools needed, then signs in. Never call `/usr/bin/python3` or `git` from the launchers on the Mac: both trigger Apple's 19 GB developer tools install.
 
 ## Files
 
