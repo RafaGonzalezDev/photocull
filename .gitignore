@@ -7,6 +7,7 @@ __pycache__/
 _progress.json
 _job.log
 _home.log
+_claude_plan.json
 *.tmp
 .DS_Store
 # Rebuilt automatically from the example sheets

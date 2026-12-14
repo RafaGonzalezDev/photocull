@@ -66,10 +66,18 @@
         "{model}",
         "--effort",
         "{effort}",
+        "--tools",
+        "Read",
         "--allowedTools",
         "Read",
+        "--strict-mcp-config",
+        "--disable-slash-commands",
+        "--no-session-persistence",
         "--add-dir",
-        "{examples_dir}"
+        "{examples_dir}",
+        "--output-format",
+        "stream-json",
+        "--verbose"
       ]
     },
     "fast_burst_seconds": 3,

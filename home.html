@@ -127,6 +127,14 @@
     <div class="b"><div id="b5" style="width:0"></div></div>
     <div class="line"><span>Weekly limit</span><span id="pw">–</span></div>
     <div class="b" style="margin-bottom:2px;"><div id="bw" style="width:0"></div></div>
+    <div id="claudePlan" class="hidden">
+      <h2 style="margin-top:16px;">YOUR CLAUDE PLAN</h2>
+      <div class="line"><span>5-hour limit</span><span id="c5">–</span></div>
+      <div class="b"><div id="cb5" style="width:0"></div></div>
+      <div class="line"><span>Weekly limit</span><span id="cw">–</span></div>
+      <div class="b" style="margin-bottom:2px;"><div id="cbw" style="width:0"></div></div>
+      <div class="muted" id="cAsOf" style="margin-top:6px;"></div>
+    </div>
   </div>
 
   <div class="card runs hidden" id="runsCard">
@@ -151,6 +159,15 @@ function fmtReset(v) {
   return " · resets " + d.toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" });
 }
 function show(id, on) { $(id).classList.toggle("hidden", !on); }
+function isPast(v) { const d = v ? new Date(typeof v === "number" ? v * 1000 : v) : null; return !!d && !isNaN(d) && d < new Date(); }
+function planRows(p, t5, b5, tw, bw) {        // a window whose reset time has passed is empty again
+  [[p.five_hour, p.five_hour_resets, t5, b5], [p.weekly, p.weekly_resets, tw, bw]].forEach(([v, r, t, b]) => {
+    if (v == null) { $(t).textContent = "not available yet"; $(b).style.width = "0"; return; }
+    const pct = isPast(r) ? 0 : v;
+    $(t).textContent = Math.round(pct) + "% used" + (isPast(r) ? " · reset since" : fmtReset(r));
+    $(b).style.width = pct + "%"; $(b).classList.toggle("hi", pct >= 80);
+  });
+}
 function fillEfforts() {                       // the levels the chosen model has; its default selected
   const m = ((state && state.models) || [])[$("modelSel").value || 0] || {};
   $("effortSel").innerHTML = "";
@@ -207,11 +224,13 @@ function render() {
     $("startBtn").disabled = !n;
     const rate = measured.per_photo_5h;              // measured on real runs; unknown for untested ones
     const cost = n && rate ? Math.max(1, Math.round(n * rate)) : 0;
-    $("lCost").textContent = rate || !n ? "5-hour limit, about" : "5-hour limit";
+    const planName = isClaude ? "Claude" : "ChatGPT";
+    $("lCost").textContent = rate || !n ? planName + " 5-hour, about" : planName + " 5-hour";
     $("sCost").textContent = rate || !n ? "+" + cost + "%" : "not measured";
     const mins = Math.max(2, Math.round(n / 40));
     $("startNote").textContent = n ? `About ${mins} minutes. You can review the picks when it's done.` : "";
-    const used = s.plan && s.plan.five_hour != null ? s.plan.five_hour : null;
+    const pl = isClaude ? s.claude_plan : s.plan;
+    const used = pl && pl.five_hour != null ? (isPast(pl.five_hour_resets) ? 0 : pl.five_hour) : null;
     const over = used != null && !!rate && used + cost > 100;
     show("limitWarn", over);
     if (over) $("limitWarn").textContent = "This is more than you have left in this 5-hour window. It will pause at the limit, and you continue here after the reset. Nothing is lost.";
@@ -220,11 +239,13 @@ function render() {
   if (active) renderJob(job);
 
 
-  const p = s.plan || {};
-  $("p5").textContent = p.five_hour != null ? Math.round(p.five_hour) + "% used" + fmtReset(p.five_hour_resets) : "not available yet";
-  $("pw").textContent = p.weekly != null ? Math.round(p.weekly) + "% used" + fmtReset(p.weekly_resets) : "not available yet";
-  $("b5").style.width = (p.five_hour || 0) + "%"; $("b5").classList.toggle("hi", (p.five_hour || 0) >= 80);
-  $("bw").style.width = (p.weekly || 0) + "%"; $("bw").classList.toggle("hi", (p.weekly || 0) >= 80);
+  planRows(s.plan || {}, "p5", "b5", "pw", "bw");
+  const cp = s.claude_plan;
+  show("claudePlan", !!cp || models.some(m => m.agent === "claude" && m.signed_in));
+  planRows(cp || {}, "c5", "cb5", "cw", "cbw");
+  $("cAsOf").textContent = cp && cp.as_of ? "As of the last Claude run, " +
+    new Date(cp.as_of).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" }) + "." :
+    "Shown after the first Claude run.";
 
   const done = (s.runs || []).filter(r => r.finished);
   show("runsCard", done.length > 0);

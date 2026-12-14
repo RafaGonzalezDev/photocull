@@ -668,6 +668,59 @@ def agent_text(raw):
     return "\n".join(out) if found else raw
 
 
+def stream_stats(raw):
+    """(cost_usd, last rate_limit_info) from a Claude Code event stream; (0, None) otherwise."""
+    cost, info = 0.0, None
+    for line in raw.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if d.get("type") == "result":
+            cost += float(d.get("total_cost_usd") or 0)
+        elif d.get("type") == "rate_limit_event":
+            info = dict(d.get("rate_limit_info") or {}, written_at=d.get("written_at"))
+    return cost, info
+
+
+CLAUDE_PLAN = ROOT / "_claude_plan.json"   # last plan usage Claude Code reported (start page)
+
+
+def claude_probe():
+    """One tiny Claude call (Haiku, ~5k tokens) to read the plan usage after a run: during a run every
+    batch reports the usage from before it started. Returns claude_plan() or None."""
+    exe = shutil.which("claude", path=agent_path())
+    if not exe:
+        return None
+    try:
+        r = subprocess.run([exe, "-p", "Reply with just OK", "--model", "claude-haiku-5-5", "--effort", "low",
+                            "--tools", "Read", "--strict-mcp-config", "--disable-slash-commands",
+                            "--no-session-persistence", "--output-format", "stream-json", "--verbose"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+                           cwd=str(Path.home()), stdin=subprocess.DEVNULL,
+                           **({"creationflags": 0x08000000} if os.name == "nt" else {}))
+    except Exception:
+        return None
+    info = stream_stats(r.stdout)[1]
+    if info and info.get("unifiedWindows"):
+        save_json(CLAUDE_PLAN, info)
+        return claude_plan()
+    return None
+
+
+def claude_plan():
+    """{'five_hour', 'weekly' (percent), '..._resets' (epoch s), 'as_of'} or None."""
+    info = load_json(CLAUDE_PLAN, None)
+    if not info or not info.get("unifiedWindows"):
+        return None
+    w = info["unifiedWindows"]
+    pct = lambda k: round(100 * float((w.get(k) or {}).get("utilization") or 0), 1)
+    return {"five_hour": pct("five_hour"), "weekly": pct("seven_day"),
+            "five_hour_resets": (w.get("five_hour") or {}).get("resetsAt"),
+            "weekly_resets": (w.get("seven_day") or {}).get("resetsAt"), "as_of": info.get("written_at")}
+
 
 def extract_json(text):
     """Find the last JSON object in an agent's output."""
@@ -772,6 +825,7 @@ def run_jobs(run, jobs, a, on_done=None):
     total = {"n": len(queue), "done": 0}
     progress(step="ai", status="running", steps={"ai": [0, total["n"]]})
     state = {"no_sandbox": False, "limit": None, "usage": None, "tick": 0, "ok": 0}
+    usage = {"cost": 0.0, "claude": []}
     while running or (queue and not state["limit"]):      # paused or stopped: let running ones finish
         state["tick"] += 1
         if state["tick"] % 30 == 0:
@@ -788,6 +842,17 @@ def run_jobs(run, jobs, a, on_done=None):
             if proc.poll() is None:
                 continue
             running.remove(item)
+            raw = (W(run) / "batches" / f"{b.stem}.log").read_text(encoding="utf-8", errors="replace")
+            cost, info = stream_stats(raw)
+            usage["cost"] += cost
+            if info and info.get("unifiedWindows"):
+                if str(info.get("written_at")) >= str(load_json(CLAUDE_PLAN, {}).get("written_at")):
+                    save_json(CLAUDE_PLAN, info)
+                w = info["unifiedWindows"]
+                usage["claude"].append({k: round(100 * float((w.get(n) or {}).get("utilization") or 0), 1)
+                                        for k, n in (("five_hour", "five_hour"), ("weekly", "seven_day"))} |
+                                       {"five_hour_resets": (w.get("five_hour") or {}).get("resetsAt"),
+                                        "weekly_resets": (w.get("seven_day") or {}).get("resetsAt")})
             if collect(b, d):
                 state["ok"] += 1
                 total["done"] += 1
@@ -800,7 +865,7 @@ def run_jobs(run, jobs, a, on_done=None):
                     queue.extend((nb, nd, nt, 1) for nb, nd, nt in new)
                 progress(steps={"ai": [total["done"], total["n"]]})
                 continue
-            logtxt = agent_text((W(run) / "batches" / f"{b.stem}.log").read_text(encoding="utf-8", errors="replace"))
+            logtxt = agent_text(raw)
             if re.search(r"not logged in|please run /login|not signed in", logtxt, re.I):
                 if not state["limit"]:                   # no point retrying: stop until signed in
                     state["limit"] = "after signing in"
@@ -828,12 +893,12 @@ def run_jobs(run, jobs, a, on_done=None):
                     log(f"  Nothing is lost. Ask Claude or Codex to look at {b.stem}.log in _work/batches.")
         threading.Event().wait(1)
     if state["limit"]:
-        return {"limit": state["limit"], "failed": failed}
+        return {"limit": state["limit"], "failed": failed, "usage": usage}
     esc_failed = [b for b, t in failed if t == "escalate"]
     if esc_failed:
         log(f"Note: the strong model failed on {len(esc_failed)} batches; the fast model's "
             f"choice is used there. See the .log files in _work\\batches.")
-    return {"limit": None, "failed": failed}
+    return {"limit": None, "failed": failed, "usage": usage}
 
 
 def plan_usage():
@@ -1038,14 +1103,39 @@ def cmd_judge(a):
         else:
             log(f"AI: {model_name(tiers['first'])} judges every group; close calls go to "
                 f"{model_name(tiers['escalate'])} as soon as they are found. {a.parallel} at a time.")
+        t0 = dt.datetime.now()
+        c_before = claude_plan() if agent == "claude" else None
         result = run_jobs(run, jobs, a, on_done)
         if not result["limit"] and pool:
-            result = run_jobs(run, on_done(None, None, "none", first_left=0), a, on_done)
-        after = plan_usage()
-        if before and after and after.get("five_hour") is not None:
-            log(f"Plan after:  {usage_line(after)}  "
-                f"(this run: 5-hour +{after['five_hour'] - before['five_hour']:.0f}%, "
-                f"weekly +{after['weekly'] - before['weekly']:.0f}%)")
+            more = run_jobs(run, on_done(None, None, "none", first_left=0), a, on_done)
+            more["usage"]["cost"] += result["usage"]["cost"]
+            more["usage"]["claude"] = result["usage"]["claude"] + more["usage"]["claude"]
+            result = more
+        used = {"minutes": round((dt.datetime.now() - t0).total_seconds() / 60, 1)}
+        if agent == "claude":
+            seen = result["usage"]["claude"]
+            used["cost_usd"] = round(result["usage"]["cost"], 3)
+            after_run = claude_probe() if seen else None
+            if after_run:
+                seen = seen + [after_run]
+            if seen:
+                now = {}
+                for k in ("five_hour", "weekly"):   # highest reading = latest; a reset in between counts from 0
+                    top = max(seen, key=lambda u: (u.get(k + "_resets") or 0, u[k]))
+                    base = c_before if c_before and c_before.get(k + "_resets") == top.get(k + "_resets") else \
+                        min((u for u in seen if u.get(k + "_resets") == top.get(k + "_resets")), key=lambda u: u[k])
+                    now[k] = top[k]
+                    used[k] = round(top[k] - base[k], 1)
+                log(f"Claude plan now: 5-hour {now['five_hour']:.0f}% used, weekly {now['weekly']:.0f}% used "
+                    f"(this run: 5-hour +{used['five_hour']:.0f}%, weekly +{used['weekly']:.0f}%, "
+                    f"about ${used['cost_usd']:.2f} at API prices)")
+        else:
+            after = plan_usage()
+            if before and after and after.get("five_hour") is not None:
+                used["five_hour"] = after["five_hour"] - before["five_hour"]
+                used["weekly"] = after["weekly"] - before["weekly"]
+                log(f"Plan after:  {usage_line(after)}  "
+                    f"(this run: 5-hour +{used['five_hour']:.0f}%, weekly +{used['weekly']:.0f}%)")
         if result["limit"] == "after the problem is fixed":
             progress(status="failed", message="Every AI batch failed, so the run stopped early. "
                      "Nothing is lost. Ask Claude to look at the logs in _work/batches.")
@@ -1538,6 +1628,7 @@ class HomeHandler(ReviewHandler):
             self._json({"card": _cached("card", 4, card_summary),
                         "runs": runs_summary(),
                         "plan": _cached("plan", 20, plan_usage),
+                        "claude_plan": claude_plan(),
                         "job": job_status(),
                         "models": model_choices(),
                         "reviewing": HomeHandler.run.name if HomeHandler.run else None})
