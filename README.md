@@ -9,6 +9,15 @@ your browser: it shows the card, how much of your plan the run will use, a **Sta
 progress, and your plan limits. When it is done, click **Review the picks**. If the plan limit is reached it
 pauses; click **Continue** after the reset.
 
+**Best:** after the keepers, the AI also picks the standouts of the day (about one in five) into a **Best** folder,
+with a short reason for each. Your Keepers folder stays complete. On the review page, the **★ Best** tab shows them:
+click a star to take one out, or star any keeper to add it (or press **B** when a photo is open large).
+
+**AI model and Reasoning:** under the Start button you choose which model picks the photos, and how hard it thinks.
+Each model starts on its usual level. Only GPT-6.3 Astra on high is fully tested against your reviews. The Claude models use your
+Claude plan instead of ChatGPT (handy when ChatGPT's limit is reached). A paused run always continues
+with the model it started with.
+
 ## By hand (the older launchers, still work)
 
 1. Put the SD card in.
@@ -32,13 +41,10 @@ Open this folder in Codex (in the ChatGPT app) and say it in plain words, e.g. "
 
 ## On the MacBook
 
-1. Unzip `PhotoCull.zip` and move the `PhotoCull` folder to your **Pictures** folder.
-2. Put the SD card in (card reader) and double-click **Cull photos.command**.
-3. The first time, macOS says it can't check the file. Click **Done**, open **System Settings → Privacy & Security**,
-   scroll down and click **Open Anyway** next to "Cull photos.command". Then double-click it again.
-   (Do the same once for Review photos and Redo AI picks if you use them.)
-4. First time only: it may ask to install Apple's command line tools (for Python): click Install. If it asks for
-   Node.js, install the LTS version from nodejs.org and double-click again. Then sign in with your ChatGPT account.
+The Mac gets PhotoCull from GitHub (Claude keeps it up to date, see below). Open **PhotoCull** from the Dock.
+The first time it sets itself up: Python, Codex and Claude Code install by themselves, without Apple's developer
+tools or Node.js, and it asks you to sign in with your ChatGPT account once. Claude can sign you in to Claude too.
+If macOS says it can't check the app, open **System Settings → Privacy & Security** and click **Open Anyway**.
 
 After that it works like on the PC. Your picking profile (`taste.md` and the `examples` folder) is included.
 
