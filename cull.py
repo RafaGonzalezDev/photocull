@@ -1681,6 +1681,27 @@ class HomeHandler(ReviewHandler):
         super().do_POST()
 
 
+def ensure_claude_code():
+    """Install Claude Code once if it is missing, with Anthropic's official installer. It needs no
+    developer tools on the Mac (only bash and curl). Tried once per machine; failures are only logged."""
+    marker = ROOT / ".claude_install_tried"
+    if shutil.which("claude", path=agent_path()) or marker.exists():
+        return
+    marker.write_text(dt.datetime.now().isoformat(), encoding="utf-8")
+    if os.name == "nt":
+        cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+               "irm https://claude.ai/install.ps1 | iex"]
+    else:
+        cmd = ["/bin/bash", "-c", "curl -fsSL https://claude.ai/install.sh | bash"]
+    log("Installing Claude Code (first time only, for the Claude models)...")
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=900,
+                           **({"creationflags": 0x08000000} if os.name == "nt" else {}))
+        log("Claude Code installed." if r.returncode == 0 else f"Claude Code install failed:\n{r.stdout[-800:]}{r.stderr[-800:]}")
+    except Exception as e:
+        log(f"Claude Code install failed: {e}")
+
+
 def cmd_home(a):
     """Start page: python cull.py home. Used by the PhotoCull app icon."""
     url = f"http://127.0.0.1:{HOME_PORT}/"
@@ -1709,6 +1730,7 @@ def cmd_home(a):
             if (dt.datetime.now() - LAST_SEEN["t"]).total_seconds() > 45 * 60:
                 os._exit(0)                              # unused for a while: quit
     threading.Thread(target=housekeeping, daemon=True).start()
+    threading.Thread(target=ensure_claude_code, daemon=True).start()
     log(f"PhotoCull start page: {url}")
     if not a.no_browser:
         webbrowser.open(url)
