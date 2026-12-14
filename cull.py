@@ -416,9 +416,10 @@ def load_examples(attached=True):
 
 
 def example_files(run_name):
-    """Photos of this run that are used as examples (left out when measuring agreement)."""
+    """Photos used as examples (left out when measuring agreement). Matched by file name over all
+    examples, not only this run's: a run can cover days an example came from under another run name."""
     data = load_json(EXAMPLES / "examples.json", {"examples": []})
-    return {f for e in data["examples"] if e["run"] == run_name for f in e["files"]}
+    return {f for e in data["examples"] for f in e["files"]}
 
 
 def cmd_learn(a):
@@ -1157,7 +1158,14 @@ def cmd_judge(a):
             log(f"Your plan's usage limit is reached. {who} says: try again {result['limit']}.")
             log("Then double-click the same shortcut again. It continues where it stopped.")
             return "paused"
-    merge_picks(run)
+    else:
+        used = None
+    cmp = merge_picks(run)
+    if used is not None and isinstance(cmp, dict):   # a redo on a reviewed run: keep the comparison
+        tests = load_json(W(run) / "model_tests.json", [])
+        tests.append(dict(model=model_name(tiers["escalate"] if mode == "strong" else tiers["first"]),
+                          mode=mode, when=dt.datetime.now().isoformat(timespec="minutes"), **cmp, **used))
+        save_json(W(run) / "model_tests.json", tests)
 
 
 def merge_picks(run):
@@ -1192,11 +1200,11 @@ def merge_picks(run):
     progress(status="done", step="review", run=run.name, keepers=c["keep"], not_kept=c["maybe"],
              unusable=c["reject"])
     log(f"Keepers: {r['folder']}")
-    compare_with_reference(run)                  # reads the state as just sorted
+    cmp = compare_with_reference(run)            # reads the state as just sorted
     if (W(run) / "feedback.json").exists():
         (W(run) / "feedback.json").unlink()      # new picks: the old review no longer applies
     write_feedback(run)
-    return True
+    return cmp or True
 
 
 def answer_sets(ref):
@@ -1211,7 +1219,7 @@ def compare_with_reference(run, state=None):
     state = state or load_json(W(run) / "state.json", {})
     if not ref.get("picks"):
         return None
-    shown = example_files(run.name)             # the AI saw your picks of these: not a fair test
+    shown = example_files(run.name) & set(ref["picks"])   # the AI saw your picks of these: not a fair test
     sets = answer_sets(ref)
     key = {f: ("keep" if v == "keep" else "drop") for f, v in ref["picks"].items() if f not in shown}
     lost = extra = same = 0
@@ -1232,6 +1240,17 @@ def compare_with_reference(run, state=None):
                 lost += 1
             else:
                 extra += 1
+    # Right number per burst: kept as many frames as you did, whichever frames. Fair even when the answer
+    # key came from reviewing another model's picks (a different frame of the same shot is often a coin flip).
+    groups_n = groups_ok = count_off = 0
+    for sg in state["groups"]:
+        fs = [p for p in sg["photos"] if p["file"] in key and p["file"] not in sets]
+        if not fs or sg.get("kind") == "standalone":
+            continue
+        groups_n += 1
+        diff = abs(sum(p.get("final") == "keep" for p in fs) - sum(key[p["file"]] == "keep" for p in fs))
+        groups_ok += diff == 0
+        count_off += diff
     for k, (n, want) in set_size.items():
         got = set_kept.get(k, 0)
         lost += max(0, want - got)
@@ -1245,8 +1264,12 @@ def compare_with_reference(run, state=None):
         if set_size:
             log(f"  {len(set_size)} close calls count as agreed when the AI keeps one of the frames.")
         log(f"  {lost} photos you kept were dropped (lost), {extra} you dropped were kept (extra).")
+        if groups_n:
+            log(f"  Right number per burst: {groups_ok} of {groups_n} bursts ({count_off} frames too many or too few in total).")
         log("  The review page shows them under 'Differences'.")
-    return {"same": same, "lost": lost, "extra": extra}
+    return {"same": same, "lost": lost, "extra": extra, "agreement": round(same / total, 3) if total else None,
+            "bursts_right_number": f"{groups_ok}/{groups_n}", "frames_off": count_off,
+            "kept": sum(p.get("final") == "keep" for sg in state["groups"] for p in sg["photos"])}
 
 
 # ------------------------------------------------------------------ review
@@ -1759,7 +1782,7 @@ def cmd_rejudge(a):
     if is_paused(run):
         log(f"Continuing the paused AI step for {run.name}.")
         a.run, a.redo = run.name, False
-        if cmd_judge(a) != "paused":
+        if cmd_judge(a) != "paused" and not getattr(a, "no_review", False):
             a.port, a.no_browser = 8765, False
             cmd_review(a)
         return
@@ -1791,7 +1814,7 @@ def cmd_rejudge(a):
     ns = sum(len(g["photos"]) for g in st["groups"] if g.get("kind") == "standalone")
     log(f"Regrouped {len(photos)} photos: {nb} bursts to compare, {ns} standalone shots to check.")
     a.run, a.redo = run.name, False
-    if cmd_judge(a) != "paused":
+    if cmd_judge(a) != "paused" and not getattr(a, "no_review", False):
         a.port, a.no_browser = 8765, False
         cmd_review(a)
 
@@ -1867,6 +1890,7 @@ def main():
     p.add_argument("--effort", help="its reasoning level, e.g. high")
     p.set_defaults(fn=cmd_judge)
     p = sub.add_parser("rejudge"); p.add_argument("run", nargs="?", default="latest")
+    p.add_argument("--no-review", action="store_true", help="do not open the review page afterwards")
     p.add_argument("--agent", choices=["codex", "claude"])
     p.add_argument("--parallel", type=int, default=CONFIG["judge"]["parallel"])
     p.add_argument("--mode", choices=["tiered", "strong"])
