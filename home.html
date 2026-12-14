@@ -203,10 +203,18 @@ function render() {
   show("modelRow", models.length > 1);
   const model = models[$("modelSel").value || 0] || {};
   const measured = (model.measured || {})[$("effortSel").value] || {};
+  const learned = (model.learned || {})[$("effortSel").value] || {};
+  // Plan use per photo: a measured figure from config.json first, else what this computer learned from its
+  // own runs (exact tokens x plan % per token); the Best step's part is added when it has run before.
+  const cullRate = measured.per_photo_5h || learned.cull_per_photo_5h || 0;
+  const rate = cullRate ? cullRate + (learned.best_per_photo_5h || 0) : 0;
+  const estNote = !measured.per_photo_5h && learned.cull_per_photo_5h ?
+    `Cost estimated from ${learned.runs} run${learned.runs === 1 ? "" : "s"} on this computer.` : "";
   const isClaude = model.agent === "claude";
   const notes = [];
   if (isClaude) notes.push("Uses your Claude plan instead of ChatGPT.");
   if (!measured.tested) notes.push("Not tested against your reviews yet, so its picks may differ from what you are used to.");
+  if (estNote) notes.push(estNote);
   $("modelNote").textContent = notes.join(" ");
   show("modelNote", models.length > 1 && notes.length > 0);
 
@@ -222,7 +230,6 @@ function render() {
     $("sDays").textContent = sel.days;
     $("startBtn").textContent = n ? (some ? `Start culling ${n} photos` : "Start culling") : "No photos in these days";
     $("startBtn").disabled = !n;
-    const rate = measured.per_photo_5h;              // measured on real runs; unknown for untested ones
     const cost = n && rate ? Math.max(1, Math.round(n * rate)) : 0;
     const planName = isClaude ? "Claude" : "ChatGPT";
     $("lCost").textContent = rate || !n ? planName + " 5-hour, about" : planName + " 5-hour";

@@ -686,7 +686,73 @@ def stream_stats(raw):
     return cost, info
 
 
+def log_tokens(raw):
+    """Tokens an agent call used, from its log: Codex prints "tokens used <n>", Claude Code's result
+    event has a usage block. 0 when the log has neither."""
+    n = sum(int(m.replace(",", "")) for m in re.findall(r"tokens used\s*\n\s*([\d,]+)", raw))
+    for line in raw.splitlines():
+        if line.startswith("{") and '"result"' in line:
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if d.get("type") == "result":
+                u = d.get("usage") or {}
+                n += sum(int(u.get(k) or 0) for k in ("input_tokens", "cache_read_input_tokens",
+                                                      "cache_creation_input_tokens", "output_tokens"))
+    return n
+
+
 CLAUDE_PLAN = ROOT / "_claude_plan.json"   # last plan usage Claude Code reported (start page)
+USAGE_STATS = ROOT / "_usage_stats.json"   # what each finished AI pass used on this machine (start page estimates)
+
+
+def record_usage(run, step, model, photos, used, tokens):
+    """One row per finished AI pass: the model, how many photos, exact tokens and the plan readings."""
+    if not photos or not tokens:
+        return
+    rows = load_json(USAGE_STATS, [])
+    rows.append({"when": dt.datetime.now().isoformat(timespec="minutes"), "run": run.name, "step": step,
+                 "agent": model.get("agent", "codex"), "model": model["model"], "effort": model.get("effort", ""),
+                 "photos": photos, "tokens": tokens, **{k: used.get(k) for k in ("five_hour", "weekly", "cost_usd")}})
+    save_json(USAGE_STATS, rows[-300:])
+
+
+def usage_estimates():
+    """Plan use per photo for every model and level that has run on this machine.
+    Tokens are exact; a plan reading lags and moves in whole percents, so the plan % per token is pooled
+    over all runs of that model that have a reading (else over all runs of that program), and multiplied by
+    the model's own tokens per photo. A run = the cull plus, when it ran, the Best step (per photo of the run).
+    {(agent, model, effort): {"cull_per_photo_5h", "best_per_photo_5h", ..._week, "cost_per_photo", "runs"}}"""
+    rows = [r for r in load_json(USAGE_STATS, []) if r.get("tokens") and r.get("photos")]
+
+    def ratio(rs, k):
+        rs = [r for r in rs if r.get(k) is not None]
+        t = sum(r["tokens"] for r in rs)
+        return sum(max(0.0, r[k]) for r in rs) / t if t and rs else None
+
+    out = {}
+    for key in {(r["agent"], r["model"], r["effort"]) for r in rows}:
+        mine = [r for r in rows if (r["agent"], r["model"], r["effort"]) == key]
+        same_model = [r for r in rows if (r["agent"], r["model"]) == key[:2]]
+        same_agent = [r for r in rows if r["agent"] == key[0]]
+        tpp, cost = {}, 0.0
+        for step in ("cull", "best"):
+            rs = [r for r in mine if r["step"] == step]
+            if rs:
+                tpp[step] = sum(r["tokens"] / r["photos"] for r in rs) / len(rs)
+                costs = [r["cost_usd"] / r["photos"] for r in rs if r.get("cost_usd") is not None]
+                cost += sum(costs) / len(costs) if costs else 0
+        est = {"runs": sum(r["step"] == "cull" for r in mine), "tokens_per_photo": round(sum(tpp.values()))}
+        for k, name in (("five_hour", "per_photo_5h"), ("weekly", "per_photo_week")):
+            rt = ratio(same_model, k)
+            rt = rt if rt is not None else ratio(same_agent, k)
+            for step in ("cull", "best"):           # the start page adds the Best part to a measured cull figure
+                est[f"{step}_{name}"] = round(tpp[step] * rt, 4) if rt is not None and step in tpp else None
+        if key[0] == "claude":
+            est["cost_per_photo"] = round(cost, 4)
+        out[key] = est
+    return out
 
 
 def claude_probe():
@@ -836,7 +902,7 @@ def run_jobs(run, jobs, a, on_done=None, kind="cull", tiers=None, extra=None):
     total = {"n": len(queue), "done": 0}
     progress(step=step, status="running", steps={step: [0, total["n"]]})
     state = {"no_sandbox": False, "limit": None, "usage": None, "tick": 0, "ok": 0}
-    usage = {"cost": 0.0, "claude": []}
+    usage = {"cost": 0.0, "claude": [], "tokens": 0}
     while running or (queue and not state["limit"]):      # paused or stopped: let running ones finish
         state["tick"] += 1
         if state["tick"] % 30 == 0:
@@ -856,6 +922,7 @@ def run_jobs(run, jobs, a, on_done=None, kind="cull", tiers=None, extra=None):
             raw = (W(run) / "batches" / f"{b.stem}.log").read_text(encoding="utf-8", errors="replace")
             cost, info = stream_stats(raw)
             usage["cost"] += cost
+            usage["tokens"] += log_tokens(raw)
             if info and info.get("unifiedWindows"):
                 if str(info.get("written_at")) >= str(load_json(CLAUDE_PLAN, {}).get("written_at")):
                     save_json(CLAUDE_PLAN, info)
@@ -993,6 +1060,37 @@ def check_model_args(a):
         sys.exit(f"{model} has no reasoning level '{effort}'. See judge.choices in config.json.")
 
 
+def measure_usage(agent, before, c_before, result, t0):
+    """What one AI pass used: minutes, plan % (Codex: its session files before and after; Claude: the
+    readings in its event stream plus one closing reading) and, for Claude, the API-price cost. Logs it."""
+    used = {"minutes": round((dt.datetime.now() - t0).total_seconds() / 60, 1)}
+    if agent == "claude":
+        seen = result["usage"]["claude"]
+        used["cost_usd"] = round(result["usage"]["cost"], 3)
+        after_run = claude_probe() if seen else None
+        if after_run:
+            seen = seen + [after_run]
+        if seen:
+            now = {}
+            for k in ("five_hour", "weekly"):   # highest reading = latest; a reset in between counts from 0
+                top = max(seen, key=lambda u: (u.get(k + "_resets") or 0, u[k]))
+                base = c_before if c_before and c_before.get(k + "_resets") == top.get(k + "_resets") else \
+                    min((u for u in seen if u.get(k + "_resets") == top.get(k + "_resets")), key=lambda u: u[k])
+                now[k] = top[k]
+                used[k] = round(top[k] - base[k], 1)
+            log(f"Claude plan now: 5-hour {now['five_hour']:.0f}% used, weekly {now['weekly']:.0f}% used "
+                f"(this run: 5-hour +{used['five_hour']:.0f}%, weekly +{used['weekly']:.0f}%, "
+                f"about ${used['cost_usd']:.2f} at API prices)")
+    else:
+        after = plan_usage()
+        if before and after and after.get("five_hour") is not None:
+            used["five_hour"] = after["five_hour"] - before["five_hour"]
+            used["weekly"] = after["weekly"] - before["weekly"]
+            log(f"Plan after:  {usage_line(after)}  "
+                f"(this run: 5-hour +{used['five_hour']:.0f}%, weekly +{used['weekly']:.0f}%)")
+    return used
+
+
 def cmd_judge(a):
     """Two tiers: a fast model judges every group and says if it is sure; the strong model
     re-judges the close calls. Close calls start as soon as their first batch is done."""
@@ -1124,32 +1222,12 @@ def cmd_judge(a):
             more = run_jobs(run, on_done(None, None, "none", first_left=0), a, on_done)
             more["usage"]["cost"] += result["usage"]["cost"]
             more["usage"]["claude"] = result["usage"]["claude"] + more["usage"]["claude"]
+            more["usage"]["tokens"] += result["usage"]["tokens"]
             result = more
-        used = {"minutes": round((dt.datetime.now() - t0).total_seconds() / 60, 1)}
-        if agent == "claude":
-            seen = result["usage"]["claude"]
-            used["cost_usd"] = round(result["usage"]["cost"], 3)
-            after_run = claude_probe() if seen else None
-            if after_run:
-                seen = seen + [after_run]
-            if seen:
-                now = {}
-                for k in ("five_hour", "weekly"):   # highest reading = latest; a reset in between counts from 0
-                    top = max(seen, key=lambda u: (u.get(k + "_resets") or 0, u[k]))
-                    base = c_before if c_before and c_before.get(k + "_resets") == top.get(k + "_resets") else \
-                        min((u for u in seen if u.get(k + "_resets") == top.get(k + "_resets")), key=lambda u: u[k])
-                    now[k] = top[k]
-                    used[k] = round(top[k] - base[k], 1)
-                log(f"Claude plan now: 5-hour {now['five_hour']:.0f}% used, weekly {now['weekly']:.0f}% used "
-                    f"(this run: 5-hour +{used['five_hour']:.0f}%, weekly +{used['weekly']:.0f}%, "
-                    f"about ${used['cost_usd']:.2f} at API prices)")
-        else:
-            after = plan_usage()
-            if before and after and after.get("five_hour") is not None:
-                used["five_hour"] = after["five_hour"] - before["five_hour"]
-                used["weekly"] = after["weekly"] - before["weekly"]
-                log(f"Plan after:  {usage_line(after)}  "
-                    f"(this run: 5-hour +{used['five_hour']:.0f}%, weekly +{used['weekly']:.0f}%)")
+        used = measure_usage(agent, before, c_before, result, t0)
+        if result["limit"] is None and mode == "strong":
+            record_usage(run, "cull", tiers["escalate"], sum(len(g["photos"]) for _, d, _ in jobs
+                                                              for g in d["groups"]), used, result["usage"]["tokens"])
         if result["limit"] == "after the problem is fixed":
             progress(status="failed", message="Every AI batch failed, so the run stopped early. "
                      "Nothing is lost. Ask Claude to look at the logs in _work/batches.")
@@ -1582,6 +1660,7 @@ def model_choices():
     'installed' says whether that agent's command (codex / claude) is on this computer."""
     judge = load_json(ROOT / "config.json", CONFIG)["judge"]
     path = agent_path()
+    est = usage_estimates()                         # learned on this machine from finished runs
     out = []
     for c in judge.get("choices", []):
         agent = c.get("agent", "codex")
@@ -1589,7 +1668,9 @@ def model_choices():
         found = _cached("which " + exe, 30, lambda: shutil.which(exe, path=path))
         signed_in = bool(found) and (agent != "claude" or _cached("claude signed in", 30,
                                                                     lambda: claude_signed_in(found)))
-        out.append(dict(c, agent=agent, installed=bool(found), signed_in=signed_in))
+        learned = {e: est[(agent, c["model"], e)] for e in c.get("efforts", [c.get("effort", "")])
+                   if (agent, c["model"], e) in est}
+        out.append(dict(c, agent=agent, installed=bool(found), signed_in=signed_in, learned=learned))
     return out
 
 
@@ -1954,8 +2035,16 @@ def cmd_best(a):
     log(f"Best: {model_name(model)} picks the standouts from {len(keepers)} keepers "
         f"({len(groups)} sheets).")
     t0 = dt.datetime.now()
+    before = plan_usage() if model["agent"] == "codex" else None
+    c_before = claude_plan() if model["agent"] == "claude" else None
     result = run_jobs(run, jobs, a, kind="best", tiers={"best": model},
                       extra={"total": len(keepers), "share": cfg.get("share", "15 to 25%"), "per_sheet": per_sheet})
+    if jobs:
+        used = measure_usage(model["agent"], before, c_before, result, t0)
+        if result["limit"] is None:                # per photo of the whole run, so it adds to the cull's figure
+            record_usage(run, "best", model, round(sum(len(g["photos"]) for g in st["groups"])
+                                                   * sum(len(gg["photos"]) for _, d, _ in jobs for gg in d["groups"])
+                                                   / len(keepers)), used, result["usage"]["tokens"])
     who = "Claude" if model["agent"] == "claude" else "Codex"
     if result["limit"]:
         msg = (f"{who} is not signed in on this computer yet. Sign in once, then click Continue."
