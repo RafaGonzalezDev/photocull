@@ -983,9 +983,12 @@ def batch_files(run, prefix):
 
 
 def check_model_args(a):
-    """Refuse a reasoning level the chosen model does not offer, before anything is changed."""
+    """Refuse a reasoning level the chosen model does not offer, before anything is changed.
+    A model from the list without --agent brings its own program (Codex or Claude)."""
     model, effort = getattr(a, "model", None), getattr(a, "effort", None)
     choices = [c for c in CONFIG["judge"].get("choices", []) if c["model"] == model]
+    if choices and not getattr(a, "agent", None):
+        a.agent = choices[0].get("agent", "codex")
     if model and effort and choices and not any(effort in c.get("efforts", [effort]) for c in choices):
         sys.exit(f"{model} has no reasoning level '{effort}'. See judge.choices in config.json.")
 
@@ -1571,7 +1574,7 @@ def agent_path():
     if os.name == "nt":
         extra = [os.path.expandvars(r"%APPDATA%\npm"), os.path.expandvars(r"%ProgramFiles%\nodejs"),
                  str(Path.home() / ".local" / "bin")]
-    return os.pathsep.join(extra + [os.environ.get("PATH", "")])
+    return os.pathsep.join([os.environ.get("PATH", "")] + extra)   # PATH first: what this shell finds wins
 
 
 def model_choices():
