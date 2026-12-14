@@ -32,6 +32,7 @@
   .link { background:none; border:0; color:var(--muted); font:inherit; font-size:13px; cursor:pointer; padding:0; text-decoration:underline; }
   .dates { display:flex; gap:10px; margin-top:12px; align-items:center; }
   .model { display:flex; gap:10px; margin-top:12px; align-items:center; }
+  .model select#effortSel { flex:0 0 auto; }
   .model select { flex:1; background:#242424; border:1px solid var(--line); color:var(--text); border-radius:8px; padding:6px 8px; font:inherit; color-scheme:dark; }
   .dates input { background:#242424; border:1px solid var(--line); color:var(--text); border-radius:8px; padding:6px 8px; font:inherit; color-scheme:dark; }
   .steps { margin:4px 0 0; padding:0; list-style:none; }
@@ -86,6 +87,7 @@
     </div>
     <div class="model hidden" id="modelRow">
       <span class="muted">AI model</span><select id="modelSel"></select>
+      <span class="muted">Reasoning</span><select id="effortSel"></select>
     </div>
     <div class="muted hidden" id="modelNote" style="margin-top:6px;"></div>
     <div class="msg warn hidden" id="limitWarn"></div>
@@ -149,6 +151,13 @@ function fmtReset(v) {
   return " · resets " + d.toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" });
 }
 function show(id, on) { $(id).classList.toggle("hidden", !on); }
+function fillEfforts() {                       // the levels the chosen model has; its default selected
+  const m = ((state && state.models) || [])[$("modelSel").value || 0] || {};
+  $("effortSel").innerHTML = "";
+  (m.efforts || []).forEach(e => $("effortSel").add(new Option(e + (e === m.effort ? " (default)" : ""), e)));
+  $("effortSel").value = m.effort || "";
+  $("effortSel").classList.toggle("hidden", !(m.efforts || []).length);
+}
 
 function render() {
   const s = state, job = s.job || {}, card = s.card || {};
@@ -167,6 +176,7 @@ function render() {
   const models = s.models || [];
   if (models.length && !$("modelSel").options.length) {   // built once, so the choice stays put
     models.forEach((m, i) => $("modelSel").add(new Option(m.label, i)));
+    fillEfforts();
   }
   models.forEach((m, i) => {                                // a model whose program is missing can't be picked
     const o = $("modelSel").options[i]; if (!o) return;
@@ -175,10 +185,11 @@ function render() {
   });
   show("modelRow", models.length > 1);
   const model = models[$("modelSel").value || 0] || {};
+  const measured = (model.measured || {})[$("effortSel").value] || {};
   const isClaude = model.agent === "claude";
   const notes = [];
   if (isClaude) notes.push("Uses your Claude plan instead of ChatGPT.");
-  if (!model.tested) notes.push("Not tested against your reviews yet, so its picks may differ from what you are used to.");
+  if (!measured.tested) notes.push("Not tested against your reviews yet, so its picks may differ from what you are used to.");
   $("modelNote").textContent = notes.join(" ");
   show("modelNote", models.length > 1 && notes.length > 0);
 
@@ -194,7 +205,7 @@ function render() {
     $("sDays").textContent = sel.days;
     $("startBtn").textContent = n ? (some ? `Start culling ${n} photos` : "Start culling") : "No photos in these days";
     $("startBtn").disabled = !n;
-    const rate = model.per_photo_5h;              // measured on real runs; unknown for untested ones
+    const rate = measured.per_photo_5h;              // measured on real runs; unknown for untested ones
     const cost = n && rate ? Math.max(1, Math.round(n * rate)) : 0;
     $("lCost").textContent = rate || !n ? "5-hour limit, about" : "5-hour limit";
     $("sCost").textContent = rate || !n ? "+" + cost + "%" : "not measured";
@@ -286,7 +297,7 @@ $("startBtn").onclick = async () => {
   const body = {};
   if (!$("dates").classList.contains("hidden")) { body.from = $("dFrom").value; body.to = $("dTo").value; }
   const m = (state.models || [])[$("modelSel").value || 0];
-  if (m) body.model = { agent: m.agent || "codex", model: m.model, effort: m.effort || "" };
+  if (m) body.model = { agent: m.agent || "codex", model: m.model, effort: $("effortSel").value || m.effort || "" };
   dismissed = false; await post("/api/start", body); refresh();
 };
 $("contBtn").onclick = $("againBtn").onclick = async () => { dismissed = false; await post("/api/start", {}); refresh(); };
@@ -302,7 +313,8 @@ $("someDays").onclick = () => {
 };
 $("dFrom").onchange = () => { if (!$("dTo").value || $("dTo").value < $("dFrom").value) $("dTo").value = $("dFrom").value; render(); };
 $("dTo").onchange = render;
-$("modelSel").onchange = render;
+$("modelSel").onchange = () => { fillEfforts(); render(); };
+$("effortSel").onchange = render;
 
 async function refresh() {
   try { state = await (await fetch("/api/home")).json(); render(); } catch (e) {}

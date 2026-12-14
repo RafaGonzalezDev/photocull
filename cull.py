@@ -736,6 +736,8 @@ def run_jobs(run, jobs, a, on_done=None):
                 cmd.append(part.replace("{prompt}", prompt).replace("{answer}", str(answer))
                            .replace("{model}", model["model"]).replace("{examples_dir}", str(EXAMPLES))
                            .replace("{effort}", model.get("effort", "")))
+            if part == "{effort}" and not cmd[-1] and cmd[-2:-1] and cmd[-2].startswith("--"):
+                del cmd[-2:]                      # no level chosen: leave the flag out
         exe = shutil.which(cmd[0], path=agent_path())  # also where installers put it, off PATH
         if not exe:
             sys.exit(f"\nThe '{cmd[0]}' command is not installed, so the AI step can't run.\n"
@@ -892,10 +894,10 @@ def judge_tiers(agent, st=None):
 
 
 def model_name(m, label=False):
-    """'gpt-6.3-astra (high)'; with label=True the picker's name for it when it has one."""
+    """'gpt-6.3-astra (high)'; with label=True the picker's name, e.g. 'GPT-6.3 Astra · high'."""
     for c in CONFIG["judge"].get("choices", []) if label else []:
-        if c["model"] == m["model"] and c.get("effort", "") == m.get("effort", ""):
-            return c["label"].split(" (")[0]
+        if c["model"] == m["model"]:
+            return c["label"] + (f" · {m['effort']}" if m.get("effort") else "")
     return m["model"] + (f" ({m['effort']})" if m.get("effort") else "")
 
 
@@ -904,9 +906,18 @@ def batch_files(run, prefix):
                   key=lambda p: int(p.stem.split("_")[1]))
 
 
+def check_model_args(a):
+    """Refuse a reasoning level the chosen model does not offer, before anything is changed."""
+    model, effort = getattr(a, "model", None), getattr(a, "effort", None)
+    choices = [c for c in CONFIG["judge"].get("choices", []) if c["model"] == model]
+    if model and effort and choices and not any(effort in c.get("efforts", [effort]) for c in choices):
+        sys.exit(f"{model} has no reasoning level '{effort}'. See judge.choices in config.json.")
+
+
 def cmd_judge(a):
     """Two tiers: a fast model judges every group and says if it is sure; the strong model
     re-judges the close calls. Close calls start as soon as their first batch is done."""
+    check_model_args(a)
     run = resolve_run(a.run)
     st = load_json(W(run) / "state.json", {})
     per = CONFIG["judge"].get("max_groups_per_batch", 5)
@@ -1556,11 +1567,10 @@ class HomeHandler(ReviewHandler):
                     args += ["--to", str(payload["to"])]
                 pick = payload.get("model") or {}
                 c = next((c for c in model_choices() if c["model"] == pick.get("model")
-                          and c["agent"] == pick.get("agent", "codex")
-                          and c.get("effort", "") == pick.get("effort", "")), None)
-                if c:                                       # only models from the list in config.json
-                    args += ["--agent", c["agent"], "--model", c["model"]] + \
-                            (["--effort", c["effort"]] if c.get("effort") else [])
+                          and c["agent"] == pick.get("agent", "codex")), None)
+                level = pick.get("effort") or (c or {}).get("effort", "")
+                if c and (not level or level in c.get("efforts", [level])):   # only what config.json lists
+                    args += ["--agent", c["agent"], "--model", c["model"]] + (["--effort", level] if level else [])
                 _CACHE.pop("plan", None)
                 self._json({"ok": start_job(args)})
             elif path == "/api/stop":
@@ -1631,6 +1641,7 @@ def is_paused(run):
 def cmd_rejudge(a):
     """Redo the AI picks of a run with the current rules, model and sheet style.
     If the last redo was paused (plan limit), continue it instead of starting over."""
+    check_model_args(a)
     run = resolve_run(a.run)
     if is_paused(run):
         log(f"Continuing the paused AI step for {run.name}.")
@@ -1675,6 +1686,7 @@ def cmd_rejudge(a):
 # ---------------------------------------------------------------- go
 def cmd_go(a):
     """The whole flow in one command. Continues an unfinished run instead of copying again."""
+    check_model_args(a)
     runs = sorted((p for p in LIBRARY.glob("*") if (p / "_work" / "state.json").exists()),
                   key=lambda p: p.stat().st_mtime)
     # Any run that is not finished yet (not only the newest one) is continued first.
