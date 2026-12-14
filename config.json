@@ -31,10 +31,10 @@
       },
       "claude": {
         "first": {
-          "model": "sonnet"
+          "model": "claude-sonnet-5-5"
         },
         "escalate": {
-          "model": "opus"
+          "model": "claude-opus-5-5"
         }
       }
     },
@@ -63,10 +63,42 @@
         "--model",
         "{model}",
         "--allowedTools",
-        "Read"
+        "Read",
+        "--add-dir",
+        "{examples_dir}"
       ]
     },
     "fast_burst_seconds": 3,
-    "mode": "strong"
+    "mode": "strong",
+    "choices": [
+      {
+        "label": "GPT-6.3 Astra (high, recommended)",
+        "model": "gpt-6.3-astra",
+        "effort": "high",
+        "per_photo_5h": 0.08,
+        "per_photo_week": 0.007,
+        "tested": true
+      },
+      {
+        "label": "GPT-6.3 Astra (medium)",
+        "model": "gpt-6.3-astra",
+        "effort": "medium"
+      },
+      {
+        "label": "GPT-6.2 Sol (medium)",
+        "model": "gpt-6.2-sol",
+        "effort": "medium"
+      },
+      {
+        "label": "Claude Opus 5.5",
+        "agent": "claude",
+        "model": "claude-opus-5-5"
+      },
+      {
+        "label": "Claude Sonnet 5.5",
+        "agent": "claude",
+        "model": "claude-sonnet-5-5"
+      }
+    ]
   }
 }

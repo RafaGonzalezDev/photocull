@@ -388,8 +388,9 @@ def build_example_images():
     return out
 
 
-def load_examples():
-    """(images, text) to add to every AI request; empty when there are no examples."""
+def load_examples(attached=True):
+    """(images, text) to add to every AI request; empty when there are no examples.
+    attached=False: the agent gets no images with the request (Claude), so the text lists their paths."""
     data = load_json(EXAMPLES / "examples.json", {"examples": []})
     if not data["examples"]:
         return [], ""
@@ -403,7 +404,9 @@ def load_examples():
         if e.get("note"):
             line += f". His reason: {e['note']}"
         lines.append(line)
-    text = (f"## Examples of Søren's own picks (the first {len(images)} attached image(s))\n\n"
+    where = (f"the first {len(images)} attached image(s)" if attached else
+             "open these images first: " + ", ".join(str(p) for p in images))
+    text = (f"## Examples of Søren's own picks ({where})\n\n"
             "These are bursts Søren reviewed himself. Green frame and KEPT = he kept it; red frame and "
             "'dropped' = he dropped it; yellow frame and 'either' = a close call where he keeps only one. They are NOT part of your task: do not answer for them.\n"
             "Use them to calibrate: how many frames of a burst he keeps, when a small change of view "
@@ -629,7 +632,7 @@ You are doing a first-pass cull of travel photos. Follow these rules:
 
 {examples}## Your groups
 
-Each group is one contact sheet image (attached, and also on disk at the path shown).
+Each group is one contact sheet image ({where}).
 The tiles on a sheet are labelled with letters. For every group, decide which letters to keep.
 Groups marked STANDALONE are not bursts: their photos are unrelated, so do not compare them with each other.
 Judge each photo on its own and keep it unless it is clearly a failed or accidental shot (lens cap, the ground,
@@ -647,6 +650,23 @@ subject where one frame has the better timing and another the better sharpness o
 tell which is better. Frames that merely look alike, where one is clearly better or both are kept, are "sure": true.
 Include all {n} groups. Do not create or change any files.
 """
+
+
+def agent_text(raw):
+    """Claude Code writes a JSON event stream (--output-format stream-json): return its result text
+    plus any plain lines. Other agents' plain output is returned unchanged."""
+    out, found = [], False
+    for line in raw.splitlines():
+        try:
+            d = json.loads(line)
+        except ValueError:
+            out.append(line)
+            continue
+        if isinstance(d, dict) and d.get("type") == "result":
+            found = True
+            out.append(str(d.get("result", "")))
+    return "\n".join(out) if found else raw
+
 
 
 def extract_json(text):
@@ -679,17 +699,20 @@ def run_jobs(run, jobs, a, on_done=None):
     agent = a.agent or CONFIG["judge"]["agent"]
     template = CONFIG["judge"]["commands"][agent]
     rules = (ROOT / "taste.md").read_text(encoding="utf-8")
-    ex_images, ex_text = load_examples()
+    attached = "{images}" in template                 # Codex: images attached; Claude: it reads them itself
+    ex_images, ex_text = load_examples(attached)
+    run_tiers = judge_tiers(agent, load_json(W(run) / "state.json", {}))
 
     def launch(bpath, data, tier, attempt=1):
-        model = CONFIG["judge"]["tiers"][agent][tier]
+        model = run_tiers[tier]
         task = W(run) / "batches" / f"{bpath.stem}.task.md"
         sheets = ex_images + [str(W(run) / g["sheet"]) for g in data["groups"]]
         lines = [f"- Image {k}: group {g['group']}"
                  f"{' (STANDALONE: judge each photo on its own)' if g.get('kind') == 'standalone' else ''}"
                  f", letters {', '.join(p['label'] for p in g['photos'])} (file: {W(run) / g['sheet']})"
                  for k, g in enumerate(data["groups"], len(ex_images) + 1)]
-        task.write_text(JUDGE_TASK.format(rules=rules, examples=ex_text, groups="\n".join(lines),
+        where = "attached, and also on disk at the path shown" if attached else "open it from the path shown"
+        task.write_text(JUDGE_TASK.format(rules=rules, examples=ex_text, groups="\n".join(lines), where=where,
                                           n=len(data["groups"])), encoding="utf-8-sig")
         # One line, no quotes: survives Windows command-line parsing.
         prompt = f"Read {task} and do exactly what it says."
@@ -711,9 +734,9 @@ def run_jobs(run, jobs, a, on_done=None):
                 cmd.append(",".join(sheets))
             else:
                 cmd.append(part.replace("{prompt}", prompt).replace("{answer}", str(answer))
-                           .replace("{model}", model["model"])
+                           .replace("{model}", model["model"]).replace("{examples_dir}", str(EXAMPLES))
                            .replace("{effort}", model.get("effort", "")))
-        exe = shutil.which(cmd[0])
+        exe = shutil.which(cmd[0], path=agent_path())  # also where installers put it, off PATH
         if not exe:
             sys.exit(f"\nThe '{cmd[0]}' command is not installed, so the AI step can't run.\n"
                      f"Start the flow with 'Cull photos' (it installs what is missing) "
@@ -734,7 +757,7 @@ def run_jobs(run, jobs, a, on_done=None):
         for f in (W(run) / "batches" / f"{bpath.stem}.answer.txt",
                   W(run) / "batches" / f"{bpath.stem}.log"):
             if f.exists():
-                obj = extract_json(f.read_text(encoding="utf-8", errors="replace"))
+                obj = extract_json(agent_text(f.read_text(encoding="utf-8", errors="replace")))
                 ids = {g["group"] for g in data["groups"]}
                 obj = {k: v for k, v in (obj or {}).items() if k in ids}   # never answers for examples
                 if obj:
@@ -775,11 +798,17 @@ def run_jobs(run, jobs, a, on_done=None):
                     queue.extend((nb, nd, nt, 1) for nb, nd, nt in new)
                 progress(steps={"ai": [total["done"], total["n"]]})
                 continue
-            logtxt = (W(run) / "batches" / f"{b.stem}.log").read_text(encoding="utf-8", errors="replace")
-            if re.search(r"usage limit|rate limit", logtxt, re.I):
+            logtxt = agent_text((W(run) / "batches" / f"{b.stem}.log").read_text(encoding="utf-8", errors="replace"))
+            if re.search(r"not logged in|please run /login|not signed in", logtxt, re.I):
+                if not state["limit"]:                   # no point retrying: stop until signed in
+                    state["limit"] = "after signing in"
+                    log("  The AI program is not signed in. Stopping; nothing is lost.")
+                continue
+            if re.search(r"usage limit|rate limit|limit reached|hit your [^\n]*limit", logtxt, re.I):
                 if not state["limit"]:                   # plan limit: pause, redo later
                     m = re.search(r"try again (at [^\n]+?|in [^\n]+?)\.?\s*$", logtxt, re.I | re.M)
-                    state["limit"] = m.group(1) if m else "later"
+                    m2 = re.search(r"resets? (?:at )?([^\n|]+?)\.?\s*$", logtxt, re.I | re.M)
+                    state["limit"] = m.group(1) if m else f"at {m2.group(1)}" if m2 else "later"
                     log("  Plan usage limit reached. Pausing; nothing is lost.")
                 continue
             if attempt < 2:
@@ -852,6 +881,24 @@ def usage_line(u):
             if u and u.get("five_hour") is not None else "plan usage not available")
 
 
+def judge_tiers(agent, st=None):
+    """The models for a run: config.json, with the run's own choice (the start page's model picker,
+    saved in state.json) as the strong model, the one that judges every group in strong mode."""
+    tiers = {k: dict(v) for k, v in CONFIG["judge"]["tiers"][agent].items()}
+    pick = (st or {}).get("judge_model")
+    if pick and pick.get("agent", "codex") == agent:
+        tiers["escalate"] = {"model": pick["model"], "effort": pick.get("effort", "")}
+    return tiers
+
+
+def model_name(m, label=False):
+    """'gpt-6.3-astra (high)'; with label=True the picker's name for it when it has one."""
+    for c in CONFIG["judge"].get("choices", []) if label else []:
+        if c["model"] == m["model"] and c.get("effort", "") == m.get("effort", ""):
+            return c["label"].split(" (")[0]
+    return m["model"] + (f" ({m['effort']})" if m.get("effort") else "")
+
+
 def batch_files(run, prefix):
     return sorted((W(run) / "batches").glob(f"{prefix}_*.json"),
                   key=lambda p: int(p.stem.split("_")[1]))
@@ -866,14 +913,36 @@ def cmd_judge(a):
     existing = [load_json(b, {}) for b in batch_files(run, "batch")]
     if not any((W(run) / "picks").glob("*.json")) and any(len(b.get("groups", [])) > per for b in existing):
         make_batches(run, st["groups"])           # runs prepared by an older version
-    agent = a.agent or CONFIG["judge"]["agent"]
-    tiers = CONFIG["judge"]["tiers"][agent]
     by_id = {g["id"]: g for g in st["groups"]}
     fast = CONFIG["judge"].get("fast_burst_seconds", 3)
     mode = getattr(a, "mode", None) or st.get("mode") or CONFIG["judge"].get("mode", "tiered")
     if st.get("mode") != mode:
         st["mode"] = mode
         save_json(W(run) / "state.json", st)
+    # The model is chosen when the AI step starts and saved with the run, so a run that pauses
+    # and continues later keeps the same model (and "decided by" stays right).
+    saved = st.get("judge_model")                     # set when this run's AI step first started
+    asked = getattr(a, "model", None)
+    if saved and not a.redo:                          # continuing: same agent and model as before
+        agent = saved.get("agent", "codex")
+        if (asked or a.agent) and (asked, a.agent or agent) != (saved["model"], agent):
+            log(f"This run started with {model_name(saved)}; continuing with it.")
+    else:
+        agent = a.agent or CONFIG["judge"]["agent"]
+        default = CONFIG["judge"]["tiers"][agent]["escalate"]
+        effort = getattr(a, "effort", None) or (asked and next(
+            (c.get("effort") for c in CONFIG["judge"].get("choices", [])
+             if c["model"] == asked and c.get("agent", "codex") == agent), None))
+
+        want = {"agent": agent, "model": asked or default["model"],
+                "effort": effort or default.get("effort", "")}
+        if saved != want:
+            st["judge_model"] = want
+            save_json(W(run) / "state.json", st)
+    a.agent = agent                                   # run_jobs uses it
+    tiers = judge_tiers(agent, st)
+    progress(model=model_name(tiers["escalate"], label=True) if mode == "strong" else
+             f"{model_name(tiers['first'], label=True)} + {model_name(tiers['escalate'], label=True)}")
     queued_esc = set()
     for f in batch_files(run, "esc"):
         queued_esc.update(g["group"] for g in load_json(f, {}).get("groups", []))
@@ -953,11 +1022,11 @@ def cmd_judge(a):
     if jobs:
         log(f"Plan before: {usage_line(before)}")
         if mode == "strong":
-            log(f"AI (quality reference): {tiers['escalate']['model']} judges every group, "
+            log(f"AI (quality reference): {model_name(tiers['escalate'])} judges every group, "
                 f"{a.parallel} at a time.")
         else:
-            log(f"AI: {tiers['first']['model']} judges every group; close calls go to "
-                f"{tiers['escalate']['model']} as soon as they are found. {a.parallel} at a time.")
+            log(f"AI: {model_name(tiers['first'])} judges every group; close calls go to "
+                f"{model_name(tiers['escalate'])} as soon as they are found. {a.parallel} at a time.")
         result = run_jobs(run, jobs, a, on_done)
         if not result["limit"] and pool:
             result = run_jobs(run, on_done(None, None, "none", first_left=0), a, on_done)
@@ -973,11 +1042,18 @@ def cmd_judge(a):
             log("The AI step stopped early because every batch failed. Double-click the same shortcut")
             log("again once the problem is fixed. It continues where it stopped.")
             return "paused"
+        who = "Claude" if agent == "claude" else "Codex"
+        if result["limit"] == "after signing in":
+            progress(status="failed", message=f"{who} is not signed in on this computer yet. "
+                     f"Sign in once, then click Continue. Nothing is lost.")
+            log("")
+            log(f"{who} is not signed in on this computer yet. Sign in once, then continue.")
+            return "paused"
         if result["limit"]:
             progress(status="paused", until=result["limit"],
-                     message=f"Your plan's 5-hour limit is reached. Codex says: try again {result['limit']}.")
+                     message=f"Your plan's 5-hour limit is reached. {who} says: try again {result['limit']}.")
             log("")
-            log(f"Your plan's usage limit is reached. Codex says: try again {result['limit']}.")
+            log(f"Your plan's usage limit is reached. {who} says: try again {result['limit']}.")
             log("Then double-click the same shortcut again. It continues where it stopped.")
             return "paused"
     merge_picks(run)
@@ -987,10 +1063,10 @@ def merge_picks(run):
     """Combine the answers: the strong model's answer wins for close calls."""
     state = load_json(W(run) / "state.json", {})
     picks = {}
-    tiers = CONFIG["judge"]["tiers"][CONFIG["judge"]["agent"]]
+    tiers = judge_tiers((state.get("judge_model") or {}).get("agent") or CONFIG["judge"]["agent"], state)
     strong_only = state.get("mode") == "strong"
     for prefix, tag in (("batch", ""), ("esc", "Checked by the strong model. ")):
-        by = tiers["escalate"]["model"] if (prefix == "esc" or strong_only) else tiers["first"]["model"]
+        by = model_name(tiers["escalate"] if (prefix == "esc" or strong_only) else tiers["first"])
         for f in sorted((W(run) / "picks").glob(f"{prefix}_*.json")):
             try:
                 for gid, v in load_json(f, {}).items():
@@ -1327,6 +1403,42 @@ def runs_summary():
     return out
 
 
+def agent_path():
+    """PATH with the usual install places of Codex and Claude Code (a shortcut starts with a bare PATH)."""
+    extra = [str(Path.home() / ".local" / "bin"), "/opt/homebrew/bin", "/usr/local/bin",
+             str(Path.home() / ".npm-global" / "bin")]
+    if os.name == "nt":
+        extra = [os.path.expandvars(r"%APPDATA%\npm"), os.path.expandvars(r"%ProgramFiles%\nodejs"),
+                 str(Path.home() / ".local" / "bin")]
+    return os.pathsep.join(extra + [os.environ.get("PATH", "")])
+
+
+def model_choices():
+    """The start page's model picker: judge.choices in config.json (read fresh), first = default.
+    'installed' says whether that agent's command (codex / claude) is on this computer."""
+    judge = load_json(ROOT / "config.json", CONFIG)["judge"]
+    path = agent_path()
+    out = []
+    for c in judge.get("choices", []):
+        agent = c.get("agent", "codex")
+        exe = judge["commands"][agent][0]
+        found = _cached("which " + exe, 30, lambda: shutil.which(exe, path=path))
+        signed_in = bool(found) and (agent != "claude" or _cached("claude signed in", 30,
+                                                                    lambda: claude_signed_in(found)))
+        out.append(dict(c, agent=agent, installed=bool(found), signed_in=signed_in))
+    return out
+
+
+def claude_signed_in(exe):
+    """'claude auth status' says loggedIn (JSON). Unknown answers count as signed in."""
+    try:
+        r = subprocess.run([exe, "auth", "status"], capture_output=True, text=True, timeout=15,
+                           **({"creationflags": 0x08000000} if os.name == "nt" else {}))
+        return '"loggedIn": false' not in r.stdout.replace('":false', '": false')
+    except Exception:
+        return True
+
+
 def job_running():
     p = JOB["proc"]
     return p is not None and p.poll() is None
@@ -1337,12 +1449,7 @@ def start_job(args):
         return False
     save_json(PROGRESS, {"status": "starting", "steps": {},
                          "started": dt.datetime.now().isoformat(timespec="seconds")})
-    env = dict(os.environ)
-    extra = [str(Path.home() / ".local" / "bin"), "/opt/homebrew/bin", "/usr/local/bin",
-             str(Path.home() / ".npm-global" / "bin")]
-    if os.name == "nt":
-        extra = [os.path.expandvars(r"%APPDATA%\npm"), os.path.expandvars(r"%ProgramFiles%\nodejs")]
-    env["PATH"] = os.pathsep.join(extra + [env.get("PATH", "")])
+    env = dict(os.environ, PATH=agent_path())
     kw = {}
     if os.name == "nt":
         kw["creationflags"] = 0x08000000                 # no console window
@@ -1421,6 +1528,7 @@ class HomeHandler(ReviewHandler):
                         "runs": runs_summary(),
                         "plan": _cached("plan", 20, plan_usage),
                         "job": job_status(),
+                        "models": model_choices(),
                         "reviewing": HomeHandler.run.name if HomeHandler.run else None})
         elif path == "/api/icon":
             body = (ROOT / "icon.png").read_bytes() if (ROOT / "icon.png").exists() else b""
@@ -1446,6 +1554,13 @@ class HomeHandler(ReviewHandler):
                     args += ["--from", str(payload["from"])]
                 if payload.get("to"):
                     args += ["--to", str(payload["to"])]
+                pick = payload.get("model") or {}
+                c = next((c for c in model_choices() if c["model"] == pick.get("model")
+                          and c["agent"] == pick.get("agent", "codex")
+                          and c.get("effort", "") == pick.get("effort", "")), None)
+                if c:                                       # only models from the list in config.json
+                    args += ["--agent", c["agent"], "--model", c["model"]] + \
+                            (["--effort", c["effort"]] if c.get("effort") else [])
                 _CACHE.pop("plan", None)
                 self._json({"ok": start_job(args)})
             elif path == "/api/stop":
@@ -1542,6 +1657,7 @@ def cmd_rejudge(a):
     draft = {}
     st["finished"] = False
     st["mode"] = getattr(a, "mode", None) or CONFIG["judge"].get("mode", "tiered")
+    st.pop("judge_model", None)                         # a redo uses the model asked for now
     save_json(W(run) / "state.json", st)
     save_json(W(run) / "review_draft.json", draft)
     for old in (W(run) / "picks").glob("*.json"):
@@ -1608,6 +1724,8 @@ def main():
     p.add_argument("--agent", choices=["codex", "claude"])
     p.add_argument("--parallel", type=int, default=CONFIG["judge"]["parallel"])
     p.add_argument("--mode", choices=["tiered", "strong"])
+    p.add_argument("--model", help="the model that judges every group, e.g. gpt-6.3-astra")
+    p.add_argument("--effort", help="its reasoning level, e.g. high")
     p.add_argument("--no-review", action="store_true", help="used by the start page")
     p.set_defaults(fn=cmd_go)
     p = sub.add_parser("prepare"); p.add_argument("source", nargs="?", default="auto")
@@ -1620,11 +1738,15 @@ def main():
     p.add_argument("--parallel", type=int, default=CONFIG["judge"]["parallel"])
     p.add_argument("--redo", action="store_true")
     p.add_argument("--mode", choices=["tiered", "strong"])
+    p.add_argument("--model", help="the model that judges every group, e.g. gpt-6.3-astra")
+    p.add_argument("--effort", help="its reasoning level, e.g. high")
     p.set_defaults(fn=cmd_judge)
     p = sub.add_parser("rejudge"); p.add_argument("run", nargs="?", default="latest")
     p.add_argument("--agent", choices=["codex", "claude"])
     p.add_argument("--parallel", type=int, default=CONFIG["judge"]["parallel"])
     p.add_argument("--mode", choices=["tiered", "strong"])
+    p.add_argument("--model", help="the model that judges every group, e.g. gpt-6.3-astra")
+    p.add_argument("--effort", help="its reasoning level, e.g. high")
     p.set_defaults(fn=cmd_rejudge)
     p = sub.add_parser("merge"); p.add_argument("run", nargs="?", default="latest")
     p.set_defaults(fn=lambda a: merge_picks(resolve_run(a.run)))

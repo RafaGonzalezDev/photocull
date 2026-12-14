@@ -31,6 +31,8 @@
   .muted { color:var(--muted); font-size:13px; }
   .link { background:none; border:0; color:var(--muted); font:inherit; font-size:13px; cursor:pointer; padding:0; text-decoration:underline; }
   .dates { display:flex; gap:10px; margin-top:12px; align-items:center; }
+  .model { display:flex; gap:10px; margin-top:12px; align-items:center; }
+  .model select { flex:1; background:#242424; border:1px solid var(--line); color:var(--text); border-radius:8px; padding:6px 8px; font:inherit; color-scheme:dark; }
   .dates input { background:#242424; border:1px solid var(--line); color:var(--text); border-radius:8px; padding:6px 8px; font:inherit; color-scheme:dark; }
   .steps { margin:4px 0 0; padding:0; list-style:none; }
   .steps li { display:flex; align-items:center; gap:10px; padding:7px 0; }
@@ -71,7 +73,7 @@
     <div class="stats">
       <div class="stat"><div class="l" id="lPhotos">Photos on the card</div><div class="v" id="sPhotos">–</div></div>
       <div class="stat"><div class="l" id="lDays">Days</div><div class="v" id="sDays">–</div></div>
-      <div class="stat"><div class="l">5-hour limit, about</div><div class="v" id="sCost">–</div></div>
+      <div class="stat"><div class="l" id="lCost">5-hour limit, about</div><div class="v" id="sCost">–</div></div>
     </div>
     <button class="btn" id="startBtn">Start culling</button>
     <div class="row" style="margin-top:10px; justify-content:space-between;">
@@ -82,6 +84,10 @@
       <span class="muted">From</span><input type="date" id="dFrom">
       <span class="muted">to</span><input type="date" id="dTo">
     </div>
+    <div class="model hidden" id="modelRow">
+      <span class="muted">AI model</span><select id="modelSel"></select>
+    </div>
+    <div class="muted hidden" id="modelNote" style="margin-top:6px;"></div>
     <div class="msg warn hidden" id="limitWarn"></div>
   </div>
 
@@ -130,7 +136,6 @@
 
 <script>
 const $ = id => document.getElementById(id);
-const PER_PHOTO_5H = 0.08, PER_PHOTO_WEEK = 0.007;     // measured on real runs, strong model
 let state = null, dismissed = false;
 
 async function post(url, body) {
@@ -159,6 +164,24 @@ function render() {
   show("noCard", !active && open.length === 0 && !card.found);
   if (card.message) $("noCardMsg").textContent = card.message;
 
+  const models = s.models || [];
+  if (models.length && !$("modelSel").options.length) {   // built once, so the choice stays put
+    models.forEach((m, i) => $("modelSel").add(new Option(m.label, i)));
+  }
+  models.forEach((m, i) => {                                // a model whose program is missing can't be picked
+    const o = $("modelSel").options[i]; if (!o) return;
+    o.disabled = !m.installed || !m.signed_in;
+    o.text = m.label + (!m.installed ? " (not installed)" : !m.signed_in ? " (not signed in)" : "");
+  });
+  show("modelRow", models.length > 1);
+  const model = models[$("modelSel").value || 0] || {};
+  const isClaude = model.agent === "claude";
+  const notes = [];
+  if (isClaude) notes.push("Uses your Claude plan instead of ChatGPT.");
+  if (!model.tested) notes.push("Not tested against your reviews yet, so its picks may differ from what you are used to.");
+  $("modelNote").textContent = notes.join(" ");
+  show("modelNote", models.length > 1 && notes.length > 0);
+
   if (open.length) $("contName").textContent = open[open.length - 1].name;
 
   if (card.found) {
@@ -171,12 +194,14 @@ function render() {
     $("sDays").textContent = sel.days;
     $("startBtn").textContent = n ? (some ? `Start culling ${n} photos` : "Start culling") : "No photos in these days";
     $("startBtn").disabled = !n;
-    const cost = n ? Math.max(1, Math.round(n * PER_PHOTO_5H)) : 0;
-    $("sCost").textContent = "+" + cost + "%";
+    const rate = model.per_photo_5h;              // measured on real runs; unknown for untested ones
+    const cost = n && rate ? Math.max(1, Math.round(n * rate)) : 0;
+    $("lCost").textContent = rate || !n ? "5-hour limit, about" : "5-hour limit";
+    $("sCost").textContent = rate || !n ? "+" + cost + "%" : "not measured";
     const mins = Math.max(2, Math.round(n / 40));
     $("startNote").textContent = n ? `About ${mins} minutes. You can review the picks when it's done.` : "";
     const used = s.plan && s.plan.five_hour != null ? s.plan.five_hour : null;
-    const over = used != null && used + cost > 100;
+    const over = used != null && !!rate && used + cost > 100;
     show("limitWarn", over);
     if (over) $("limitWarn").textContent = "This is more than you have left in this 5-hour window. It will pause at the limit, and you continue here after the reset. Nothing is lost.";
   }
@@ -240,7 +265,7 @@ function renderJob(job) {
       bar.append(f); $("steps").append(bar);
     }
   });
-  $("jobRun").textContent = job.run || "";
+  $("jobRun").textContent = [job.run, job.model].filter(Boolean).join(" · ");
   $("jobTitle").textContent = { done: "Done", paused: "Paused", failed: "Stopped", stopped: "Stopped" }[job.status] || "Culling";
   show("stopBtn", job.running);
   const m = $("jobMsg");
@@ -260,6 +285,8 @@ async function openReview(name) {
 $("startBtn").onclick = async () => {
   const body = {};
   if (!$("dates").classList.contains("hidden")) { body.from = $("dFrom").value; body.to = $("dTo").value; }
+  const m = (state.models || [])[$("modelSel").value || 0];
+  if (m) body.model = { agent: m.agent || "codex", model: m.model, effort: m.effort || "" };
   dismissed = false; await post("/api/start", body); refresh();
 };
 $("contBtn").onclick = $("againBtn").onclick = async () => { dismissed = false; await post("/api/start", {}); refresh(); };
@@ -275,6 +302,7 @@ $("someDays").onclick = () => {
 };
 $("dFrom").onchange = () => { if (!$("dTo").value || $("dTo").value < $("dFrom").value) $("dTo").value = $("dFrom").value; render(); };
 $("dTo").onchange = render;
+$("modelSel").onchange = render;
 
 async function refresh() {
   try { state = await (await fetch("/api/home")).json(); render(); } catch (e) {}
