@@ -255,7 +255,7 @@ function render() {
     const name = document.createElement("span"); name.className = "name";
     name.textContent = r.name;
     const info = document.createElement("span"); info.className = "muted";
-    info.textContent = `${r.keepers} of ${r.photos} kept` + (r.reviewed ? " · reviewed" : "");
+    info.textContent = `${r.keepers} of ${r.photos} kept` + (r.best != null ? ` · ${r.best} best` : "") + (r.reviewed ? " · reviewed" : "");
     const b = document.createElement("button"); b.className = "btn ghost small"; b.textContent = "Review";
     b.onclick = () => openReview(r.name);
     row.append(name, info, b); $("runs").append(row);
@@ -276,10 +276,11 @@ function renderJob(job) {
     ["copy", "Copy and verify the photos"],
     ["previews", "Previews and grouping"],
     ["ai", "AI picks"],
+    ["best", "Best photos"],
     ["review", "Ready to review"],
   ];
   const order = rows.map(r => r[0]);
-  const at = job.status === "done" ? 4 : Math.max(0, order.indexOf(now === "groups" ? "previews" : now));
+  const at = job.status === "done" ? rows.length : Math.max(0, order.indexOf(now === "groups" ? "previews" : now));
   $("steps").innerHTML = "";
   rows.forEach(([key, label], i) => {
     const li = document.createElement("li");
@@ -288,12 +289,14 @@ function renderJob(job) {
     const ic = document.createElement("span"); ic.className = "ic"; ic.textContent = "✓";
     const t = document.createElement("span"); t.textContent = label;
     const n = document.createElement("span"); n.className = "n";
-    if (st[key]) n.textContent = key === "ai" ? `${st[key][0]} / ${st[key][1]} batches` : `${st[key][0]} / ${st[key][1]}`;
+    if (st[key]) n.textContent = key === "ai" ? `${st[key][0]} / ${st[key][1]} batches` :
+      key === "best" ? `${st[key][0]} / ${st[key][1]} sheets` : `${st[key][0]} / ${st[key][1]}`;
+    if (key === "best" && job.best != null && i < at) n.textContent = `${job.best} best`;
     if (key === "review" && job.status === "done") n.textContent = `${job.keepers} keepers`;
     li.append(ic, t, n); $("steps").append(li);
-    if (key === "ai" && st.ai && cls === "now") {
+    if ((key === "ai" || key === "best") && st[key] && cls === "now") {
       const bar = document.createElement("div"); bar.className = "bar";
-      const f = document.createElement("div"); f.style.width = Math.round(100 * st.ai[0] / Math.max(1, st.ai[1])) + "%";
+      const f = document.createElement("div"); f.style.width = Math.round(100 * st[key][0] / Math.max(1, st[key][1])) + "%";
       bar.append(f); $("steps").append(bar);
     }
   });
@@ -302,7 +305,8 @@ function renderJob(job) {
   show("stopBtn", job.running);
   const m = $("jobMsg");
   m.className = "msg " + ({ done: "good", paused: "warn", failed: "bad", stopped: "warn" }[job.status] || "");
-  m.textContent = job.status === "done" ? `${job.keepers} keepers, ${job.not_kept} not kept, ${job.unusable} unusable.` : (job.message || "");
+  m.textContent = job.status === "done" ? `${job.keepers} keepers` + (job.best != null ? ` (${job.best} best)` : "") +
+    `, ${job.not_kept} not kept, ${job.unusable} unusable.` : (job.message || "");
   show("jobMsg", !job.running && !!m.textContent);
   show("reviewBtn", job.status === "done");
   show("againBtn", !job.running && ["paused", "stopped", "failed"].includes(job.status));

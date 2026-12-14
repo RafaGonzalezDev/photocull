@@ -738,7 +738,7 @@ def extract_json(text):
                 if depth == 0:
                     try:
                         obj = json.loads(text[k:end + 1])
-                        if isinstance(obj, dict) and any(str(x)[:1] in ("G", "S") for x in obj):
+                        if isinstance(obj, dict) and any(str(x)[:1] in ("G", "S", "B") for x in obj):   # groups, Best sheets
                             return obj
                     except json.JSONDecodeError:
                         pass
@@ -747,27 +747,37 @@ def extract_json(text):
     return None
 
 
-def run_jobs(run, jobs, a, on_done=None):
+def run_jobs(run, jobs, a, on_done=None, kind="cull", tiers=None, extra=None):
     """Run headless agents, a.parallel at a time. jobs: list of (batch_path, data, tier).
-    on_done(path, data, tier) may return more jobs, which start right away."""
+    on_done(path, data, tier) may return more jobs, which start right away.
+    kind "best": the Best step (best.md, BEST_TASK, no cull examples); tiers/extra come from cmd_best."""
     agent = a.agent or CONFIG["judge"]["agent"]
     template = CONFIG["judge"]["commands"][agent]
-    rules = (ROOT / "taste.md").read_text(encoding="utf-8")
+    rules = (ROOT / ("best.md" if kind == "best" else "taste.md")).read_text(encoding="utf-8")
     attached = "{images}" in template                 # Codex: images attached; Claude: it reads them itself
-    ex_images, ex_text = load_examples(attached)
-    run_tiers = judge_tiers(agent, load_json(W(run) / "state.json", {}))
+    ex_images, ex_text = ([], "") if kind == "best" else load_examples(attached)
+    run_tiers = tiers or judge_tiers(agent, load_json(W(run) / "state.json", {}))
+    step = "best" if kind == "best" else "ai"
 
     def launch(bpath, data, tier, attempt=1):
         model = run_tiers[tier]
         task = W(run) / "batches" / f"{bpath.stem}.task.md"
         sheets = ex_images + [str(W(run) / g["sheet"]) for g in data["groups"]]
-        lines = [f"- Image {k}: group {g['group']}"
-                 f"{' (STANDALONE: judge each photo on its own)' if g.get('kind') == 'standalone' else ''}"
-                 f", letters {', '.join(p['label'] for p in g['photos'])} (file: {W(run) / g['sheet']})"
-                 for k, g in enumerate(data["groups"], len(ex_images) + 1)]
         where = "attached, and also on disk at the path shown" if attached else "open it from the path shown"
-        task.write_text(JUDGE_TASK.format(rules=rules, examples=ex_text, groups="\n".join(lines), where=where,
-                                          n=len(data["groups"])), encoding="utf-8-sig")
+        if kind == "best":
+            lines = [f"- Image {k}: sheet {g['group']}, letters {g['photos'][0]['label']} to "
+                     f"{g['photos'][-1]['label']} (file: {W(run) / g['sheet']})"
+                     for k, g in enumerate(data["groups"], 1)]
+            text = BEST_TASK.format(rules=rules, groups="\n".join(lines), where=where,
+                                    n=len(data["groups"]), **(extra or {}))
+        else:
+            lines = [f"- Image {k}: group {g['group']}"
+                     f"{' (STANDALONE: judge each photo on its own)' if g.get('kind') == 'standalone' else ''}"
+                     f", letters {', '.join(p['label'] for p in g['photos'])} (file: {W(run) / g['sheet']})"
+                     for k, g in enumerate(data["groups"], len(ex_images) + 1)]
+            text = JUDGE_TASK.format(rules=rules, examples=ex_text, groups="\n".join(lines), where=where,
+                                     n=len(data["groups"]))
+        task.write_text(text, encoding="utf-8-sig")
         # One line, no quotes: survives Windows command-line parsing.
         prompt = f"Read {task} and do exactly what it says."
         # On the Mac the task goes in directly (stdin), so the agent needs no file tools to read it:
@@ -824,7 +834,7 @@ def run_jobs(run, jobs, a, on_done=None):
     queue = [(b, d, t, 1) for b, d, t in jobs]
     running, failed = [], []
     total = {"n": len(queue), "done": 0}
-    progress(step="ai", status="running", steps={"ai": [0, total["n"]]})
+    progress(step=step, status="running", steps={step: [0, total["n"]]})
     state = {"no_sandbox": False, "limit": None, "usage": None, "tick": 0, "ok": 0}
     usage = {"cost": 0.0, "claude": []}
     while running or (queue and not state["limit"]):      # paused or stopped: let running ones finish
@@ -864,7 +874,7 @@ def run_jobs(run, jobs, a, on_done=None):
                     new = on_done(b, d, t, left)
                     total["n"] += len(new)
                     queue.extend((nb, nd, nt, 1) for nb, nd, nt in new)
-                progress(steps={"ai": [total["done"], total["n"]]})
+                progress(steps={step: [total["done"], total["n"]]})
                 continue
             logtxt = agent_text(raw)
             if re.search(r"not logged in|please run /login|not signed in", logtxt, re.I):
@@ -1278,6 +1288,8 @@ def build_review_data(run):
     refdata = load_json(W(run) / "reference.json", {})
     ref, sets = refdata.get("picks", {}), answer_sets(refdata)
     draft = load_json(W(run) / "review_draft.json", {})
+    best_ai = load_json(W(run) / "best.json", {}).get("picks", {})
+    best_now = best_final(run, state) or set()
     groups = []
     for sg in state["groups"]:
         dec = sg["decision"] or {"keep": [], "note": "Not judged yet"}
@@ -1296,12 +1308,15 @@ def build_review_data(run):
                            "ref": "either" if p["file"] in sets else ref.get(p["file"]),
                            "refset": sets.get(p["file"], (None, 0))[0],
                            "refkeep": sets.get(p["file"], (None, 0))[1],
-                           "reason": p["pass1_reason"]})
+                           "reason": p["pass1_reason"],
+                           "best": p["file"] in best_now, "best_ai": p["file"] in best_ai,
+                           "best_why": best_ai.get(p["file"], "")})
         groups.append({"id": sg["id"], "kind": sg.get("kind", "burst"), "note": dec.get("note", ""),
                        "judged": sg["decision"] is not None, "photos": photos})
     fb = load_json(W(run) / "feedback.json", {})
     return {"run": state["run"], "finished": state.get("finished", False),
             "review_done": fb.get("review_done", False), "groups": groups,
+            "best_ready": (W(run) / "best.json").exists(),
             "comments": load_json(W(run) / "review_comments.json", {})}
 
 
@@ -1344,6 +1359,14 @@ def write_feedback(run, done=False):
           "photos": n_photos, "photos_you_changed": n_changed,
           "agreement": round(1 - n_changed / n_photos, 3) if n_photos else None,
           "by_model": by_model, "changes": changes}
+    best = load_json(W(run) / "best.json", {})
+    if best:
+        kept = {p["file"] for g in st["groups"] for p in g["photos"] if p.get("final") == "keep"}
+        ai = set(best.get("picks", {})) & kept
+        now = best_final(run, st) or set()
+        fb["best"] = {"model": best.get("model"), "ai_picked": len(ai), "best_now": len(now),
+                      "you_added": sorted(now - ai), "you_removed": sorted(ai - now),
+                      "ai_reasons": {f: best["picks"][f] for f in sorted(ai | now) if f in best["picks"]}}
     save_json(fb_path, fb)
     return fb
 
@@ -1378,7 +1401,8 @@ def sort_run(run, decisions=None):
     (W(run) / "results.csv").write_text("\n".join(lines), encoding="utf-8")
     state["finished"] = True
     save_json(W(run) / "state.json", state)
-    return {"counts": counts, "folder": str(run / "Keepers")}
+    best = sync_best(run, state)
+    return {"counts": counts, "folder": str(run / "Keepers"), "best": None if best is None else len(best)}
 
 
 def open_folder(path):
@@ -1437,6 +1461,17 @@ class ReviewHandler(http.server.SimpleHTTPRequestHandler):
             fb = write_feedback(self.run, done=True)
             self._json({"photos": fb["photos"], "changed": fb["photos_you_changed"],
                         "agreement": fb["agreement"]})
+        elif self.path == "/api/best":                 # star or unstar one photo for Best
+            path = W(self.run) / "best_review.json"
+            marks = load_json(path, {})
+            marks[str(payload.get("file"))] = bool(payload.get("best"))
+            save_json(path, marks)
+            n = sync_best(self.run)
+            write_feedback(self.run)
+            self._json({"best": None if n is None else len(n)})
+        elif self.path == "/api/open-best":
+            open_folder(self.run / "Best")
+            self._json({"ok": True})
         elif self.path == "/api/open":
             open_folder(self.run / "Keepers")
             self._json({"ok": True})
@@ -1519,8 +1554,10 @@ def runs_summary():
     for r in runs:
         st = load_json(W(r) / "state.json", {})
         n = sum(len(g["photos"]) for g in st.get("groups", []))
-        finished = st.get("finished", False) and not is_paused(r)
+        finished = st.get("finished", False) and not is_paused(r) and not best_pending(r)
+        best = best_final(r, st) if finished else None
         out.append({"name": r.name, "photos": n, "finished": finished,
+                    "best": None if best is None else len(best),
                     "keepers": sum(p.get("final") == "keep" for g in st.get("groups", [])
                                    for p in g["photos"]) if finished else None,
                     "reviewed": load_json(W(r) / "feedback.json", {}).get("review_done", False)})
@@ -1764,6 +1801,206 @@ def cmd_home(a):
 
 
 # ----------------------------------------------------------- rejudge
+# -------------------------------------------------------------------- best
+# Step 2: from the day's keepers, the standouts go to Best/ (links; Keepers is unchanged).
+BEST_TASK = """# Best photos task
+
+Every photo below already passed the first cull: each one is a usable keeper. Your job now is different:
+pick the standouts. Follow these rules:
+
+{rules}
+
+## Your sheets
+
+Each sheet is one contact sheet image ({where}). The tiles are labelled with letters, in the order the
+photos were taken. Compare the photos on a sheet with each other and with what you know makes a strong photo.
+
+{groups}
+
+This day has {total} keepers in all. Aim for about {share} of them overall: usually 1 to 3 per sheet of
+{per_sheet}, none when nothing on a sheet stands out, more only when a sheet is exceptional.
+
+## Answer
+
+Reply with ONLY a JSON object, no other text, one entry per sheet, for example:
+{{"B01": {{"best": ["C", "H"], "why": {{"C": "backlit figure in the doorway, layered and full of atmosphere", "H": "the whole lit pagoda with its reflection"}}}}, "B02": {{"best": [], "why": {{}}}}}}
+Give a short reason for every pick. Include all {n} sheets. Do not create or change any files.
+"""
+
+
+def best_final(run, state=None):
+    """The Best set now: the AI's picks plus Søren's stars, minus his unstars, and only keepers.
+    None when the Best step has not run for this run."""
+    best = load_json(W(run) / "best.json", None)
+    if not best:
+        return None
+    state = state or load_json(W(run) / "state.json", {})
+    kept = {p["file"] for g in state["groups"] for p in g["photos"] if p.get("final") == "keep"}
+    marks = load_json(W(run) / "best_review.json", {})
+    picked = {f for f in best.get("picks", {}) if marks.get(f, True)} | {f for f, v in marks.items() if v}
+    return picked & kept
+
+
+def sync_best(run, state=None):
+    """Make Best/ hold exactly the Best set (links to the originals, so no extra disk space).
+    A photo leaves Best/ only when its original is safely in _work/originals."""
+    final = best_final(run, state)
+    if final is None:
+        return None
+    folder = run / "Best"
+    folder.mkdir(exist_ok=True)
+    for f in final:
+        dst = folder / f
+        if not dst.exists():
+            try:
+                os.link(W(run) / "originals" / f, dst)
+            except OSError:
+                shutil.copy2(W(run) / "originals" / f, dst)
+    for old in folder.iterdir():
+        if old.is_file() and old.name not in final and (W(run) / "originals" / old.name).exists():
+            old.unlink()                              # only our own link; the photo stays in Keepers
+    return final
+
+
+def best_pending(run):
+    """The Best step started but some sheets have no answer yet (plan limit or closed window)."""
+    for f in (W(run) / "batches").glob("best_*.json"):
+        if not f.name.endswith(".task.md"):
+            d = load_json(f, {})
+            if d.get("output") and not (W(run) / d["output"]).exists():
+                return True
+    return False
+
+
+def cmd_best(a):
+    """Pick the standouts among the keepers into Best/. Continues where it stopped; --redo starts over
+    (a reviewed run's stars become the answer key and the new picks are compared with them)."""
+    check_model_args(a)
+    run = resolve_run(a.run)
+    st = load_json(W(run) / "state.json", {})
+    cfg = CONFIG.get("best", {})
+    if not st.get("finished"):
+        sys.exit("The first cull of this run is not finished yet, so there are no keepers to choose from.")
+    redo = getattr(a, "redo", False)
+    best_path = W(run) / "best.json"
+    if best_path.exists() and not redo and not best_pending(run):
+        log(f"Best: already done ({len(best_final(run, st) or [])} photos). Use --redo to pick again.")
+        return "done"
+    if redo:
+        fb = load_json(W(run) / "feedback.json", {})
+        if best_path.exists() and fb.get("review_done"):
+            save_json(W(run) / "best_reference.json", {"saved": dt.datetime.now().isoformat(),
+                                                       "best": sorted(best_final(run, st) or [])})
+            log("Saved your reviewed Best photos as the answer key.")
+        for old in list((W(run) / "batches").glob("best_*")) + list((W(run) / "best").glob("*.json")):
+            old.unlink()                              # our own working files only
+    keepers = sorted((p for g in st["groups"] for p in g["photos"] if p.get("final") == "keep"),
+                     key=lambda p: p["time"])
+    if not keepers:
+        log("Best: no keepers in this run.")
+        return "done"
+    # The model: asked for now, else the one the Best step started with, else the run's own model.
+    saved = load_json(W(run) / "best_model.json", None)
+    asked = getattr(a, "model", None)
+    if saved and not redo and best_pending(run):
+        model = saved
+    else:
+        jm = st.get("judge_model") or {"agent": CONFIG["judge"]["agent"],
+                                       **CONFIG["judge"]["tiers"][CONFIG["judge"]["agent"]]["escalate"]}
+        agent = getattr(a, "agent", None) or jm.get("agent", "codex")
+        default = jm if jm.get("agent", "codex") == agent else \
+            dict(CONFIG["judge"]["tiers"][agent]["escalate"], agent=agent)
+        effort = getattr(a, "effort", None) or (asked and next(
+            (c.get("effort") for c in CONFIG["judge"].get("choices", [])
+             if c["model"] == asked and c.get("agent", "codex") == agent), None))
+        model = {"agent": agent, "model": asked or default["model"],
+                 "effort": effort or ("" if asked else default.get("effort", ""))}
+        save_json(W(run) / "best_model.json", model)
+    a.agent = model["agent"]
+    a.parallel = getattr(a, "parallel", None) or CONFIG["judge"]["parallel"]
+    per_sheet = cfg.get("per_sheet", 12)
+    per_batch = cfg.get("sheets_per_batch", 2)
+    sheets = [keepers[i:i + per_sheet] for i in range(0, len(keepers), per_sheet)]
+    (W(run) / "best_sheets").mkdir(exist_ok=True)
+    (W(run) / "best").mkdir(exist_ok=True)
+    groups = []
+    for k, photos in enumerate(sheets, 1):
+        sid = f"B{k:02d}"
+        labelled = [dict(p, label=LABELS[i]) for i, p in enumerate(photos)]
+        groups.append({"group": sid, "kind": "best", "sheet": f"best_sheets/{sid}.jpg",
+                       "photos": [{"label": q["label"], "file": q["file"]} for q in labelled],
+                       "_draw": labelled})
+    todo_draw = [g for g in groups if not (W(run) / g["sheet"]).exists()]
+    if todo_draw:
+        with cf.ProcessPoolExecutor(max_workers=CONFIG.get("workers") or None) as ex:
+            list(ex.map(_sheet_job, [(g["group"], [dict(q, preview_abs=W(run) / q["preview"]) for q in g["_draw"]],
+                                      W(run) / g["sheet"],
+                                      f"Sheet {g['group']}: keepers, in the order they were taken", "hd")
+                                     for g in todo_draw]))
+    jobs = []
+    for b in range(0, len(groups), per_batch):
+        n = b // per_batch + 1
+        path = W(run) / "batches" / f"best_{n}.json"
+        data = {"batch": n, "output": f"best/best_{n}.json",
+                "groups": [{k: v for k, v in g.items() if k != "_draw"} for g in groups[b:b + per_batch]]}
+        save_json(path, data)
+        if not (W(run) / data["output"]).exists():
+            jobs.append((path, data, "best"))
+    progress(step="best", status="running", run=run.name, steps={"best": [len(groups) - len(jobs), len(groups)]},
+             model=model_name(model, label=True))
+    log(f"Best: {model_name(model)} picks the standouts from {len(keepers)} keepers "
+        f"({len(groups)} sheets).")
+    t0 = dt.datetime.now()
+    result = run_jobs(run, jobs, a, kind="best", tiers={"best": model},
+                      extra={"total": len(keepers), "share": cfg.get("share", "15 to 25%"), "per_sheet": per_sheet})
+    who = "Claude" if model["agent"] == "claude" else "Codex"
+    if result["limit"]:
+        msg = (f"{who} is not signed in on this computer yet. Sign in once, then click Continue."
+               if result["limit"] == "after signing in" else
+               "Every AI batch failed. Ask Claude to look at the logs in _work/batches."
+               if result["limit"] == "after the problem is fixed" else
+               f"Your plan's 5-hour limit is reached. {who} says: try again {result['limit']}.")
+        progress(status="paused", message="The keepers are ready; only the Best step waits. " + msg + " Nothing is lost.")
+        log("Best: paused. " + msg + " The Keepers folder is complete; Best continues next time.")
+        return "paused"
+    # Merge: the AI's picks with its reasons, by file name.
+    picks = {}
+    for g in groups:
+        out = load_json(W(run) / "best" / f"best_{(groups.index(g)) // per_batch + 1}.json", {})
+        v = out.get(g["group"]) or {}
+        labels = {q["label"]: q["file"] for q in g["photos"]}
+        why = v.get("why") or {}
+        for lab in v.get("best", []) or []:
+            if lab in labels:
+                picks[labels[lab]] = str(why.get(lab, ""))
+    missing = [g["group"] for g in groups
+               if not (W(run) / "best" / f"best_{groups.index(g) // per_batch + 1}.json").exists()]
+    save_json(best_path, {"model": model_name(model), "when": dt.datetime.now().isoformat(timespec="minutes"),
+                          "keepers": len(keepers), "picks": picks, "missing": missing})
+    if redo and (W(run) / "best_review.json").exists():
+        (W(run) / "best_review.json").unlink()        # new picks: the old stars no longer apply
+    final = sync_best(run) or set()
+    write_feedback(run)
+    if missing:
+        log(f"Best: no answer yet for sheet {', '.join(missing)} (see _work/batches/best_*.log). "
+            f"Start the flow again to finish them; the rest is kept.")
+    log(f"Best: {len(final)} of {len(keepers)} keepers ({len(final) / len(keepers):.0%}). Folder: {run / 'Best'}")
+    ref = load_json(W(run) / "best_reference.json", {}).get("best")
+    if redo and ref is not None:
+        ref = set(ref)
+        hit = len(final & ref)
+        log(f"Compared with your reviewed Best: {hit} of your {len(ref)} Best photos picked, "
+            f"{len(final - ref)} extra.")
+        tests = load_json(W(run) / "model_tests.json", [])
+        tests.append({"step": "best", "model": model_name(model), "when": dt.datetime.now().isoformat(timespec="minutes"),
+                      "your_best": len(ref), "picked": len(final), "hit": hit, "extra": len(final - ref),
+                      "minutes": round((dt.datetime.now() - t0).total_seconds() / 60, 1),
+                      "cost_usd": round(result["usage"]["cost"], 3) if model["agent"] == "claude" else None})
+        save_json(W(run) / "model_tests.json", tests)
+    progress(status="done", step="review", run=run.name, best=len(final))
+    return "done"
+
+
 def is_paused(run):
     """A run whose AI step stopped part-way (plan limit or closed window)."""
     for f in (W(run) / "batches").glob("*.json"):
@@ -1827,7 +2064,7 @@ def cmd_go(a):
                   key=lambda p: p.stat().st_mtime)
     # Any run that is not finished yet (not only the newest one) is continued first.
     open_runs = [r for r in runs if not load_json(r / "_work" / "state.json", {}).get("finished")
-                 or is_paused(r)]
+                 or is_paused(r) or best_pending(r)]
     if open_runs and a.source == "auto" and not (a.date_from or a.date_to):
         run = open_runs[-1]
         log(f"Continuing the unfinished run {run.name} (photos already copied).")
@@ -1837,8 +2074,12 @@ def cmd_go(a):
         return
     st = load_json(W(run) / "state.json", {})
     a.run, a.redo = run.name, False
-    if cmd_judge(a) == "paused":
-        return
+    if not st.get("finished") or is_paused(run):      # a run whose keepers are done skips straight to Best
+        if cmd_judge(a) == "paused":
+            return
+    if CONFIG.get("best", {}).get("enabled") and load_json(W(run) / "state.json", {}).get("finished"):
+        if cmd_best(a) == "paused":
+            return
     if load_json(W(run) / "state.json", {}).get("finished") and not getattr(a, "no_review", False):
         a.run, a.port, a.no_browser = run.name, 8765, False
         cmd_review(a)
@@ -1897,6 +2138,13 @@ def main():
     p.add_argument("--model", help="the model that judges every group, e.g. gpt-6.3-astra")
     p.add_argument("--effort", help="its reasoning level, e.g. high")
     p.set_defaults(fn=cmd_rejudge)
+    p = sub.add_parser("best"); p.add_argument("run", nargs="?", default="latest")
+    p.add_argument("--redo", action="store_true", help="pick again (a reviewed run's stars become the answer key)")
+    p.add_argument("--agent", choices=["codex", "claude"])
+    p.add_argument("--parallel", type=int, default=CONFIG["judge"]["parallel"])
+    p.add_argument("--model", help="the model that picks, e.g. gpt-6.3-astra (default: the run's own model)")
+    p.add_argument("--effort", help="its reasoning level, e.g. high")
+    p.set_defaults(fn=cmd_best)
     p = sub.add_parser("merge"); p.add_argument("run", nargs="?", default="latest")
     p.set_defaults(fn=lambda a: merge_picks(resolve_run(a.run)))
     p = sub.add_parser("review"); p.add_argument("run", nargs="?", default="latest")
