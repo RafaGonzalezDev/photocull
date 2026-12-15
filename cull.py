@@ -17,6 +17,7 @@ import concurrent.futures as cf
 import datetime as dt
 import hashlib
 import http.server
+import io
 import json
 import os
 import re
@@ -25,7 +26,10 @@ import subprocess
 import sys
 import threading
 import webbrowser
+from collections import Counter
+from functools import lru_cache
 from pathlib import Path
+from urllib.parse import parse_qs, unquote
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -1370,7 +1374,7 @@ def build_review_data(run):
     ref, sets = refdata.get("picks", {}), answer_sets(refdata)
     draft = load_json(W(run) / "review_draft.json", {})
     best_ai = load_json(W(run) / "best.json", {}).get("picks", {})
-    best_now = best_final(run, state) or set()
+    stars = best_marked(run) or set()
     groups = []
     for sg in state["groups"]:
         dec = sg["decision"] or {"keep": [], "note": "Not judged yet"}
@@ -1382,20 +1386,23 @@ def build_review_data(run):
                 status = "reject"
             else:
                 status = "maybe"
+            selected = draft.get(p["file"], p.get("final", status))
+            starred = p["file"] in stars
             photos.append({"file": p["file"], "label": p["label"], "preview": p["preview"],
                            "time": p["time"],
-                           "status": draft.get(p["file"], p.get("final", status)),
+                           "status": selected,
                            "ai": status, "tech": p["pass1"] == "reject",
                            "ref": "either" if p["file"] in sets else ref.get(p["file"]),
                            "refset": sets.get(p["file"], (None, 0))[0],
                            "refkeep": sets.get(p["file"], (None, 0))[1],
                            "reason": p["pass1_reason"],
-                           "best": p["file"] in best_now, "best_ai": p["file"] in best_ai,
+                           "best": starred and selected == "keep", "best_marked": starred,
+                           "best_ai": p["file"] in best_ai,
                            "best_why": best_ai.get(p["file"], "")})
         groups.append({"id": sg["id"], "kind": sg.get("kind", "burst"), "note": dec.get("note", ""),
                        "judged": sg["decision"] is not None, "photos": photos})
     fb = load_json(W(run) / "feedback.json", {})
-    return {"run": state["run"], "finished": state.get("finished", False),
+    return {"run": state["run"], "folder": run.name, "finished": state.get("finished", False),
             "review_done": fb.get("review_done", False), "groups": groups,
             "best_ready": (W(run) / "best.json").exists(),
             "comments": load_json(W(run) / "review_comments.json", {})}
@@ -1496,37 +1503,118 @@ def open_folder(path):
         pass
 
 
-class ReviewHandler(http.server.SimpleHTTPRequestHandler):
-    run = None
+WEB_TYPES = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+             ".woff2": "font/woff2", ".html": "text/html; charset=utf-8", ".txt": "text/plain; charset=utf-8"}
 
-    def __init__(self, *args, **kw):
-        super().__init__(*args, directory=str(W(self.run)), **kw)
+
+def _file_name(name):
+    """Only allow one path component, including on Windows."""
+    return bool(name) and not name.endswith((" ", ".")) and not any(c in name for c in "/\\:\0")
+
+
+def _regular_file(path):
+    """Reject symlinks, junctions and missing files anywhere along the path."""
+    try:
+        return path.resolve(strict=True) == path and path.is_file()
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def _library_run(name):
+    if not _file_name(name):
+        return None
+    run = LIBRARY / name
+    return run if _regular_file(W(run) / "state.json") else None
+
+
+class ReviewHandler(http.server.BaseHTTPRequestHandler):
+    run = None
 
     def log_message(self, *args):
         pass
 
+    def _send(self, body, content_type, cache="no-store"):
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", cache)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _file(self, path, content_type):
+        if not _regular_file(path):
+            return self.send_error(404)
+        try:
+            body = path.read_bytes()
+        except OSError:
+            return self.send_error(404)
+        self._send(body, content_type)
+
+    def _asset(self, name):
+        parts = name.split("/")
+        if not all(_file_name(part) for part in parts):
+            return self.send_error(404)
+        suffix = Path(name).suffix
+        folders = {"css": ".css", "js": ".js", "fonts": ".woff2"}
+        pages = ("home.html", "review.html", "THIRD-PARTY-NOTICES.txt")
+        if name not in pages and folders.get(parts[0]) != suffix:
+            return self.send_error(404)
+        self._file(ROOT / "static" / name, WEB_TYPES[suffix])
+
+    def _review_target(self, name, page):
+        # The standalone review server is bound to the run selected on the command line.
+        run = self.run
+        return run if run and name in (None, run.name) else None
+
+    def _review_run(self, path):
+        try:
+            params = parse_qs(self.path.partition("?")[2], keep_blank_values=True, errors="strict")
+        except ValueError:
+            return None
+        names = params.get("run", [None])
+        return self._review_target(names[0], path == "/review") if len(names) == 1 else None
+
     def do_GET(self):
-        if self.path in ("/", "/index.html"):
-            body = (ROOT / "review.html").read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(body)
-        elif self.path == "/api/data":
-            self._json(build_review_data(self.run))
+        path = self.path.partition("?")[0]
+        if path.startswith("/static/"):
+            return self._asset(unquote(path[len("/static/"):]))
+        run = self._review_run(path)
+        if not run:
+            return self.send_error(404)
+        if path in ("/", "/index.html", "/review"):
+            self._asset("review.html")
+        elif path == "/api/data":
+            self._json(build_review_data(run))
+        elif path.startswith("/previews/"):
+            name = unquote(path[len("/previews/"):])
+            if not _file_name(name) or Path(name).suffix.lower() not in PHOTO_EXT:
+                return self.send_error(404)
+            self._file(W(run) / "previews" / name, "image/jpeg")
         else:
-            super().do_GET()
+            self.send_error(404)
 
     def do_POST(self):
+        route = self.path.partition("?")[0]
+        run = self._review_run(route)
+        if not run:
+            return self.send_error(404)
+        # Sorting and opening folders must remain inside this run, even for existing links.
+        outputs = ("Keepers", "Not kept", "Unusable", "Best", "_work/originals")
+        try:
+            if any((run / name).resolve() != run / name for name in outputs):
+                return self.send_error(404)
+        except (OSError, RuntimeError):
+            return self.send_error(404)
         length = int(self.headers.get("Content-Length", 0))
         payload = json.loads(self.rfile.read(length) or b"{}")
-        if self.path == "/api/save":                   # every change is applied at once
-            save_json(W(self.run) / "review_draft.json", payload.get("decisions", {}))
-            r = sort_run(self.run, payload.get("decisions", {}))
-            write_feedback(self.run)
+        if route == "/api/save":                   # every change is applied at once
+            save_json(W(run) / "review_draft.json", payload.get("decisions", {}))
+            r = sort_run(run, payload.get("decisions", {}))
+            write_feedback(run)
             self._json(r)
-        elif self.path == "/api/comment":              # Søren's reason, per burst or standalone shot
-            path = W(self.run) / "review_comments.json"
+        elif route == "/api/comment":              # Søren's reason, per burst or standalone shot
+            path = W(run) / "review_comments.json"
             comments = load_json(path, {})
             text = str(payload.get("text", "")).strip()
             if text:
@@ -1534,40 +1622,36 @@ class ReviewHandler(http.server.SimpleHTTPRequestHandler):
             else:
                 comments.pop(str(payload.get("key")), None)
             save_json(path, comments)
-            write_feedback(self.run)
+            write_feedback(run)
             self._json({"ok": True})
-        elif self.path == "/api/done":                 # untouched now means "agreed"
-            save_json(W(self.run) / "review_draft.json", payload.get("decisions", {}))
-            sort_run(self.run, payload.get("decisions", {}))
-            fb = write_feedback(self.run, done=True)
+        elif route == "/api/done":                 # untouched now means "agreed"
+            save_json(W(run) / "review_draft.json", payload.get("decisions", {}))
+            sort_run(run, payload.get("decisions", {}))
+            fb = write_feedback(run, done=True)
             self._json({"photos": fb["photos"], "changed": fb["photos_you_changed"],
                         "agreement": fb["agreement"]})
-        elif self.path == "/api/best":                 # star or unstar one photo for Best
-            path = W(self.run) / "best_review.json"
+        elif route == "/api/best":                 # star or unstar one photo for Best
+            path = W(run) / "best_review.json"
             marks = load_json(path, {})
             marks[str(payload.get("file"))] = bool(payload.get("best"))
             save_json(path, marks)
-            n = sync_best(self.run)
-            write_feedback(self.run)
+            n = sync_best(run)
+            write_feedback(run)
             self._json({"best": None if n is None else len(n)})
-        elif self.path == "/api/open-best":
-            open_folder(self.run / "Best")
+        elif route == "/api/open-best":
+            open_folder(run / "Best")
             self._json({"ok": True})
-        elif self.path == "/api/open":
-            open_folder(self.run / "Keepers")
+        elif route == "/api/open":
+            open_folder(run / "Keepers")
             self._json({"ok": True})
-        elif self.path == "/api/finish":
-            save_json(W(self.run) / "review_draft.json", payload.get("decisions", {}))
-            self._json(sort_run(self.run, payload.get("decisions", {})))
+        elif route == "/api/finish":
+            save_json(W(run) / "review_draft.json", payload.get("decisions", {}))
+            self._json(sort_run(run, payload.get("decisions", {})))
         else:
             self.send_error(404)
 
     def _json(self, data):
-        body = json.dumps(data).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.end_headers()
-        self.wfile.write(body)
+        self._send(json.dumps(data).encode("utf-8"), "application/json")
 
 
 def cmd_review(a):
@@ -1611,6 +1695,10 @@ def _cached(key, seconds, fn):
     return val
 
 
+PREVIEW_LIMIT = 6
+THUMBNAIL_PREFIX = "/api/thumbnail/"
+
+
 def card_summary():
     cards = card_folders()
     if not cards:
@@ -1618,31 +1706,126 @@ def card_summary():
     if len(cards) > 1:
         return {"found": False, "message": "Several cards are inserted. Remove all but one."}
     photos = find_photos(cards[0])
-    per_day = {}
+    per_day, samples = {}, {}
     for p in photos:
-        day = str(dt.datetime.fromtimestamp(p.stat().st_mtime).date())
+        try:
+            timestamp = p.stat().st_mtime_ns
+        except OSError:
+            continue  # The card may have been removed during the scan.
+        day = str(dt.datetime.fromtimestamp(timestamp / 1e9).date())
         per_day[day] = per_day.get(day, 0) + 1
+        samples.setdefault(day, []).append((timestamp, p))
     days = sorted(per_day)
-    return {"found": True, "path": str(cards[0]), "photos": len(photos),
-            "first": days[0] if days else None, "last": days[-1] if days else None,
-            "days": len(days), "per_day": per_day}
+    summary = {"found": True, "path": str(cards[0]), "photos": sum(per_day.values()),
+               "first": days[0] if days else None, "last": days[-1] if days else None,
+               "days": len(days), "per_day": per_day}
+    summary["samples"] = []
+    for day in days:
+        # Spread the sample over the day, even when it starts with one long burst.
+        files = sorted(samples[day])
+        count = min(PREVIEW_LIMIT, len(files))
+        for i in range(count):
+            timestamp, path = files[i * (len(files) - 1) // max(count - 1, 1)]
+            summary["samples"].append((day, str(path), timestamp))
+    return summary
+
+
+def _preview_files(groups, best, limit):
+    """Prefer a Best cover and one representative from each scene before filling gaps."""
+    def rank(photo):
+        return photo["file"] not in best, photo.get("final") != "keep"
+
+    covers, others = [], []
+    for group in groups:
+        photos = group["photos"]
+        if not photos:
+            continue
+        lead = min(photos, key=rank)
+        covers.append(lead)
+        if len(others) < limit:
+            others.extend(p for p in photos[:limit] if p is not lead)
+    covers.sort(key=rank)
+    return [p["file"] for p in (covers + others)[:limit]]
 
 
 def runs_summary():
-    runs = sorted((p for p in LIBRARY.glob("*") if (p / "_work" / "state.json").exists()),
+    runs = sorted((p for p in LIBRARY.glob("*") if _regular_file(W(p) / "state.json")),
                   key=lambda p: p.stat().st_mtime)
     out = []
     for r in runs:
         st = load_json(W(r) / "state.json", {})
-        n = sum(len(g["photos"]) for g in st.get("groups", []))
+        groups = st.get("groups", [])
+        counts = Counter(p.get("final") for group in groups for p in group["photos"])
         finished = st.get("finished", False) and not is_paused(r) and not best_pending(r)
         best = best_final(r, st) if finished else None
-        out.append({"name": r.name, "photos": n, "finished": finished,
-                    "best": None if best is None else len(best),
-                    "keepers": sum(p.get("final") == "keep" for g in st.get("groups", [])
-                                   for p in g["photos"]) if finished else None,
-                    "reviewed": load_json(W(r) / "feedback.json", {}).get("review_done", False)})
+        summary = {
+            "name": r.name, "photos": sum(counts.values()), "finished": finished,
+            "best": None if best is None else len(best),
+            "keepers": counts["keep"] if finished else None,
+            "not_kept": counts["maybe"] if finished else None,
+            "unusable": counts["reject"] if finished else None,
+            "reviewed": load_json(W(r) / "feedback.json", {}).get("review_done", False),
+        }
+        summary["preview_files"] = _preview_files(groups, best or set(), PREVIEW_LIMIT)
+        out.append(summary)
     return out
+
+
+def home_media(server, card):
+    """Publish only the previews selected for this server's card and library."""
+    sources = {}
+
+    def register(root, path, version=""):
+        key = hashlib.sha256(os.fsencode(path) + str(version).encode()).hexdigest()
+        url = THUMBNAIL_PREFIX + key
+        sources[url] = (root, path.relative_to(root))
+        return url
+
+    card = card.copy()  # The card scan is cached across requests.
+    card["previews"] = [
+        {"day": day, "url": register(Path(card["path"]), Path(path), timestamp)}
+        for day, path, timestamp in card.pop("samples", [])
+    ]
+    runs = runs_summary()
+    for run in runs:
+        folder = W(LIBRARY / run["name"]) / "previews"
+        previews = [register(LIBRARY, folder / name) for name in run.pop("preview_files", [])
+                    if _file_name(name) and Path(name).suffix.lower() in PHOTO_EXT]
+        run["cover"] = previews[0] if previews else None
+        run["previews"] = previews
+    server.thumbnail_sources = sources
+    return {"card": card, "runs": runs}
+
+
+@lru_cache(maxsize=96)
+def _thumbnail(path, mtime_ns, size):
+    """Cache encoded bytes only. File metadata invalidates a reused filename."""
+    output = io.BytesIO()
+    with Image.open(path, formats=("JPEG",)) as image:
+        image.draft("RGB", (480, 480))
+        image.thumbnail((480, 480))
+        ImageOps.exif_transpose(image.convert("RGB")).save(output, "JPEG", quality=83)
+    return output.getvalue()
+
+
+def send_thumbnail(handler, url):
+    source = getattr(handler.server, "thumbnail_sources", {}).get(url)
+    if source is None:
+        handler.send_error(404)
+        return
+    root, relative = source
+    try:
+        path = root / relative
+        if not _regular_file(path):
+            handler.send_error(404)
+            return
+        stat = path.stat()
+        content = _thumbnail(path, stat.st_mtime_ns, stat.st_size)
+    except (OSError, ValueError, RuntimeError, Image.DecompressionBombError):
+        # A removable card or a run may disappear between listing and loading.
+        handler.send_error(404)
+        return
+    handler._send(content, "image/jpeg", "private, max-age=60")
 
 
 def agent_path():
@@ -1739,55 +1922,42 @@ def job_status():
 
 
 class HomeHandler(ReviewHandler):
-    """The start page. Review pages and their API work as before, for the run being reviewed."""
+    """Serve the start page and independent review tabs, retaining the legacy default run."""
     run = None
 
     def __init__(self, *args, **kw):
         LAST_SEEN["t"] = dt.datetime.now()
-        http.server.SimpleHTTPRequestHandler.__init__(
-            self, *args, directory=str(W(self.run) if self.run else ROOT / "_none"), **kw)
+        super().__init__(*args, **kw)
 
-    def _page(self, name):
-        body = (ROOT / name).read_bytes()
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
+    def _review_target(self, name, page):
+        if name is not None:
+            return _library_run(name)
+        if page and HomeHandler.run is None:
+            runs = [r for r in runs_summary() if r["finished"]]
+            if runs:
+                HomeHandler.run = LIBRARY / runs[-1]["name"]
+        current = self.run
+        return _library_run(current.name) if current else None
 
     def do_GET(self):
-        path = self.path.split("?")[0]
+        path = self.path.partition("?")[0]
         if path in ("/", "/index.html"):
-            self._page("home.html")
-        elif path == "/review":
-            if HomeHandler.run is None:
-                runs = [r for r in runs_summary() if r["finished"]]
-                if runs:
-                    HomeHandler.run = LIBRARY / runs[-1]["name"]
-            if HomeHandler.run is None:
-                self.send_error(404, "No finished run to review yet")
-            else:
-                self._page("review.html")
+            self._asset("home.html")
         elif path == "/api/home":
-            self._json({"card": _cached("card", 4, card_summary),
-                        "runs": runs_summary(),
+            self._json({**home_media(self.server, _cached("card", 4, card_summary)),
                         "plan": _cached("plan", 20, plan_usage),
                         "claude_plan": claude_plan(),
                         "job": job_status(),
                         "models": model_choices(),
                         "reviewing": HomeHandler.run.name if HomeHandler.run else None})
-        elif path == "/api/icon":
-            body = (ROOT / "icon.png").read_bytes() if (ROOT / "icon.png").exists() else b""
-            self.send_response(200 if body else 404)
-            self.send_header("Content-Type", "image/png")
-            self.end_headers()
-            self.wfile.write(body)
+        elif path.startswith(THUMBNAIL_PREFIX):
+            send_thumbnail(self, path)
+        elif path in ("/api/icon", "/favicon.ico"):
+            self._file(ROOT / "icon.png", "image/png")
         elif path == "/api/ping":
             self._json({"ok": True, "app": "photocull", "v": 2})
-        elif self.run is not None:
-            super().do_GET()
         else:
-            self.send_error(404)
+            super().do_GET()
 
     def do_POST(self):
         path = self.path.split("?")[0]
@@ -1812,15 +1982,10 @@ class HomeHandler(ReviewHandler):
                 stop_job()
                 self._json({"ok": True})
             else:
-                name = str(payload.get("run", ""))
-                run = LIBRARY / name
-                ok = (W(run) / "state.json").exists() and run.parent == LIBRARY
-                if ok:
+                run = _library_run(str(payload.get("run", "")))
+                if run:
                     HomeHandler.run = run
-                self._json({"ok": ok})
-            return
-        if self.run is None:
-            self.send_error(404)
+                self._json({"ok": run is not None})
             return
         super().do_POST()
 
@@ -1912,16 +2077,22 @@ Give a short reason for every pick. Include all {n} sheets. Do not create or cha
 """
 
 
-def best_final(run, state=None):
-    """The Best set now: the AI's picks plus Søren's stars, minus his unstars, and only keepers.
-    None when the Best step has not run for this run."""
+def best_marked(run):
+    """Keep star choices independent of whether the photo is currently kept."""
     best = load_json(W(run) / "best.json", None)
     if not best:
         return None
+    marks = load_json(W(run) / "best_review.json", {})
+    return {f for f in best.get("picks", {}) if marks.get(f, True)} | {f for f, v in marks.items() if v}
+
+
+def best_final(run, state=None):
+    """Only keepers appear in Best. None when the Best step has not run."""
+    picked = best_marked(run)
+    if picked is None:
+        return None
     state = state or load_json(W(run) / "state.json", {})
     kept = {p["file"] for g in state["groups"] for p in g["photos"] if p.get("final") == "keep"}
-    marks = load_json(W(run) / "best_review.json", {})
-    picked = {f for f in best.get("picks", {}) if marks.get(f, True)} | {f for f, v in marks.items() if v}
     return picked & kept
 
 
