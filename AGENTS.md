@@ -100,7 +100,7 @@ macOS: Søren opens `PhotoCull.app` (or `Cull photos.command`); the first time i
 ## Files
 
 - `cull.py`: the workflow. `config.json`: thresholds, grouping, judge command.
-- `taste.md`: the picking rules. `best.md`: the rules for the Best step. `review.html`: the optional review page.
+- `taste.md`: the picking rules. `best.md`: the rules for the Best step. `static/review.html`: the optional review page.
 - `examples/`: Søren's reviewed bursts shown to the AI (`examples.json` plus sheets). Outside `Library` on purpose, so it survives deleting runs and moves to the Mac with the folder.
 - `Library/<run>/`: `Keepers/`, `Best/`, `Not kept/`, `Unusable/`, and `_work/` with the working files (`originals/`, `previews/`, `sheets/`, `batches/`, `picks/`, `state.json`, `results.csv`). Søren deletes the whole run folder after uploading.
 
