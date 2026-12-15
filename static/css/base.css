@@ -1,0 +1,72 @@
+body {
+  background: var(--paper);
+  color: var(--ink);
+  font: 15px/1.45 var(--face);
+  font-variant-numeric: tabular-nums;
+}
+.workspace {
+  container: workspace / inline-size;
+  width: 100%;
+  height: 100dvh;
+}
+button,
+input,
+textarea,
+select {
+  font: inherit;
+  color: inherit;
+}
+button,
+a {
+  cursor: pointer;
+  line-height: 1.28;
+}
+button:disabled {
+  cursor: default;
+}
+:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+button:active:not(:disabled) {
+  opacity: 0.78;
+}
+svg {
+  width: var(--ico, 18px);
+  height: var(--ico, 18px);
+  stroke-width: 1.8;
+  flex: none;
+  display: inline-block;
+  vertical-align: middle;
+}
+[hidden] {
+  display: none !important;
+}
+img {
+  display: block;
+  max-width: 100%;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+dialog {
+  border: none;
+  margin: auto;
+  padding: 0;
+  color: inherit;
+  max-width: none;
+  max-height: none;
+}
+dialog::backdrop {
+  background: rgb(14 18 27/0.72);
+}
+body:has(dialog[open]) {
+  overflow: hidden;
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}

@@ -1,0 +1,366 @@
+.studio {
+  --base: var(--paper);
+  --inset: var(--panel);
+  --txt: var(--ink);
+  --dim: var(--muted);
+  --line: var(--hairline);
+  --hover: #292932;
+  --sel: #36363f;
+  --save: var(--keep);
+  --onsave: var(--keep-ink);
+  --gold: var(--accent);
+  --action: var(--ink);
+  --inverse: #191a21;
+  --margin: 22px;
+  --pad: 17px;
+  --side: clamp(202px, 21cqw, 310px);
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 624px;
+  overflow: hidden;
+  font: var(--regular) 15px/1.4 var(--face);
+  background: var(--base);
+  color: var(--txt);
+  font-variant-numeric: tabular-nums;
+}
+.studio * {
+  min-width: 0;
+}
+.studio button,
+.studio a,
+.inspect button,
+.aux button,
+.aux a {
+  font: inherit;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  line-height: 1.2;
+  font-size: 14px;
+  font-weight: var(--medium);
+  white-space: nowrap;
+  cursor: pointer;
+  border-radius: var(--radius);
+  transition: none;
+}
+.studio button:focus-visible,
+.inspect button:focus-visible,
+.aux button:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+  box-shadow: none;
+}
+.studio button:enabled:hover,
+.studio a:hover {
+  background: var(--hover);
+}
+.review-head,
+.brand,
+.session-actions,
+.work-area,
+.index-title {
+  display: flex;
+  align-items: center;
+}
+.review-head {
+  background: #17171f;
+  min-height: 62px;
+  padding: 0 var(--margin);
+  gap: 19px;
+  border-bottom: 1px solid var(--line);
+  flex: none;
+}
+.brand {
+  font-size: 19px;
+  font-weight: var(--heading);
+  letter-spacing: -0.04em;
+  gap: 8px;
+  white-space: nowrap;
+  --ico: 24px;
+}
+.review-head .album-name {
+  padding-left: 19px;
+  border-left: 1px solid var(--line);
+  font-size: 17px;
+  font-weight: var(--medium);
+  letter-spacing: -0.02em;
+}
+.session-date,
+.index-title > span {
+  font-size: 13px;
+  color: var(--dim);
+}
+.session-actions {
+  margin-left: auto;
+  gap: 12px;
+  flex: none;
+}
+.studio .end-review,
+.studio .folder-cmd {
+  padding: 9px 14px;
+  min-height: 35px;
+  --ico: 17px;
+}
+.studio .end-review {
+  color: var(--inverse);
+  background: var(--action);
+  border: 1px solid transparent;
+}
+.studio .end-review:enabled:hover {
+  background: var(--action);
+  filter: brightness(0.88);
+}
+.work-area {
+  flex: 1;
+  align-items: stretch;
+  min-height: 0;
+}
+
+.studio .index-title {
+  justify-content: space-between;
+  height: 52px;
+  padding: 0 var(--pad);
+  flex: none;
+}
+.studio .index-title h2 {
+  font-weight: var(--medium);
+  font-size: 15px;
+  letter-spacing: -0.01em;
+}
+
+.model-comment,
+.personal-note {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  font-size: 14px;
+  line-height: 1.45;
+  color: #d9d9e1;
+  overflow-wrap: anywhere;
+}
+.model-comment strong,
+.personal-note strong {
+  flex: none;
+  font-weight: var(--heading);
+  color: var(--ink);
+}
+.model-comment strong:after,
+.personal-note strong:after {
+  content: "";
+  display: inline-block;
+  height: 1em;
+  border-right: 1px solid #ffffff40;
+  margin-left: 12px;
+  vertical-align: -0.12em;
+}
+.reference {
+  display: flex;
+  align-items: center;
+  font-size: 13px;
+  line-height: 1.35;
+  font-weight: 500;
+  gap: 6px;
+  color: #ffdb8a;
+  padding: 6px 10px;
+  background: #282315;
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius);
+}
+.sample-strip {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 5px;
+  height: clamp(125px, 14.4cqw, 218px);
+}
+.sample-strip img {
+  height: 100%;
+  width: 100%;
+  object-fit: cover;
+  border-radius: var(--radius);
+  min-height: 0;
+}
+.photo-dialog.aux {
+  background: var(--panel);
+  color: var(--ink);
+  width: min(94vw, 510px);
+  max-height: 95dvh;
+  overflow: auto;
+  box-shadow: 0 12px 70px #0003;
+  border: 1px solid var(--line, var(--hairline));
+  border-radius: var(--radius);
+  font: var(--regular) 15px/1.45 var(--face);
+}
+.photo-dialog .inside {
+  padding: 24px;
+}
+.photo-dialog header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 20px;
+}
+.photo-dialog h2 {
+  font-size: 22px;
+  font-weight: 500;
+}
+.photo-dialog :is(button, a) {
+  padding: 10px 12px;
+  min-height: 40px;
+}
+.photo-dialog .close {
+  min-height: 32px;
+  padding: 7px;
+}
+.photo-dialog button:hover,
+.photo-dialog a:hover {
+  background: #34343e;
+}
+.photo-dialog textarea {
+  display: block;
+  width: 100%;
+  border: 1px solid #ffffff36;
+  border-radius: var(--radius);
+  resize: vertical;
+  min-height: 135px;
+  padding: 12px;
+  background: var(--paper);
+}
+.photo-dialog footer {
+  margin-top: 24px;
+}
+.photo-dialog .confirm {
+  background: var(--ink);
+  color: #191a21;
+}
+.photo-dialog .confirm:hover {
+  background: #e4e6ed;
+}
+/* Paired actions share a single footprint regardless of label or icon. */
+.job-actions,
+.photo-dialog.aux footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--action-gap);
+  flex-wrap: nowrap;
+}
+:is(.job-actions, .photo-dialog.aux footer) > :is(button, a) {
+  flex: none;
+  width: min(var(--action-width), calc((100% - var(--action-gap)) / 2));
+  height: var(--action-height);
+  min-height: 0;
+  padding: 0 8px;
+  gap: 8px;
+  font-size: 14px;
+  --ico: 16px;
+  border: 1px solid transparent;
+}
+.photo-dialog.aux footer > button:only-child {
+  width: min(100%, var(--action-width));
+}
+.launch .job-actions button.outline {
+  border-color: #ffffff47;
+}
+.photo-dialog.aux footer .go-back {
+  border-color: #ffffff38;
+}
+@media (max-width: 420px) {
+  .job-actions,
+  .photo-dialog.aux footer {
+    --action-gap: 8px;
+  }
+  :is(.job-actions, .photo-dialog.aux footer) > button {
+    padding-inline: 6px;
+    font-size: 13px;
+    gap: 6px;
+  }
+}
+@container workspace (max-width:1080px) {
+  .studio {
+    --margin: 16px;
+    --pad: 12px;
+    --side: 198px;
+  }
+  .studio .session-actions {
+    gap: 8px;
+  }
+  .studio .session-actions button {
+    padding: 9px 10px;
+  }
+  .studio .folder-cmd span {
+    display: none;
+  }
+  .studio .review-head {
+    gap: 15px;
+  }
+}
+@container workspace (max-width:945px) {
+  .studio .session-date {
+    font-size: 12px;
+  }
+}
+@container workspace (max-width:810px) {
+  .studio {
+    --margin: 14px;
+  }
+  .studio .review-head {
+    min-height: 54px;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .studio .session-date,
+  .studio .review-head .album-name {
+    display: none;
+  }
+  .studio .brand {
+    font-size: 18px;
+    --ico: 22px;
+  }
+  .model-comment,
+  .personal-note {
+    font-size: 13px;
+  }
+}
+@container workspace (max-width:620px) {
+  .studio {
+    --margin: 11px;
+  }
+  .studio .review-head {
+    gap: 6px;
+  }
+  .studio .session-actions {
+    gap: 4px;
+  }
+  .studio .session-actions button {
+    font-size: 13px;
+    min-height: 34px;
+    padding: 7px 8px;
+  }
+  .studio .review-head .brand {
+    font-size: 17px;
+    gap: 5px;
+    --ico: 20px;
+  }
+  .model-comment,
+  .personal-note {
+    display: block;
+  }
+  .scene-notes strong:after {
+    margin: 0 8px;
+  }
+}
+@media (max-width: 620px) {
+  .photo-dialog .inside {
+    padding: 16px;
+  }
+  .photo-dialog footer {
+    margin-top: 17px;
+  }
+  .photo-dialog h2 {
+    font-size: 19px;
+  }
+}
