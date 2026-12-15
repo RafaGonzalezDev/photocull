@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PhotoCull review</title>
+  <link rel="stylesheet" href="/static/css/tailwind.css">
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/base.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+  <link rel="stylesheet" href="/static/css/review.css">
+  <link rel="stylesheet" href="/static/css/viewer.css">
+</head>
+<body>
+  <main id="review" class="workspace">
+    <div class="studio">
+      <header class="review-head">
+        <div id="brand"></div>
+        <div id="title" class="album-name truncate"></div>
+        <span id="date" class="session-date"></span>
+        <div class="session-actions">
+          <span id="saved" class="saved-state" role="status"></span>
+          <button type="button" class="start-page" id="homeLink" data-cmd="home" aria-label="Start page" hidden></button>
+          <button type="button" class="folder-cmd" id="folders" data-cmd="folders" aria-label="Open folders" disabled></button>
+          <button type="button" class="end-review" id="doneBtn" data-cmd="done" disabled>Done reviewing</button>
+        </div>
+      </header>
+      <div class="work-area">
+        <aside class="group-index">
+          <div class="index-title"><h2>Scenes</h2><span id="scene-count"></span></div>
+          <nav id="scenes" class="moment-list" aria-label="Scenes"></nav>
+        </aside>
+        <section class="workpane" id="workpane" aria-label="Photo review">
+          <nav id="tabs" class="kinds" aria-label="Filter photos"></nav>
+          <div id="scene" class="flex flex-col flex-1">
+            <p class="m-auto" role="status">Loading photos…</p>
+          </div>
+        </section>
+      </div>
+    </div>
+  </main>
+  <dialog id="viewer" class="inspect" aria-labelledby="view-file"></dialog>
+  <dialog id="popup" class="photo-dialog aux" aria-labelledby="popup-title"></dialog>
+  <dialog id="error" class="photo-dialog aux" aria-labelledby="error-title"></dialog>
+  <script type="module" src="/static/js/review/main.js"></script>
+</body>
+</html>
