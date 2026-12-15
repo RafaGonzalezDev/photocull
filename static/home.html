@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PhotoCull</title>
+  <link rel="icon" href="/api/icon">
+  <link rel="stylesheet" href="/static/css/tailwind.css">
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/base.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+  <link rel="stylesheet" href="/static/css/home.css">
+</head>
+<body>
+<div class="workspace">
+  <div class="studio launch">
+    <header class="review-head">
+      <div id="brand"></div>
+      <div class="album-name">Start page</div>
+      <div class="session-actions">
+        <span class="source-state" id="cardPill">Loading…</span>
+      </div>
+    </header>
+
+    <div class="work-area">
+      <aside class="library">
+        <div class="index-title"><h2>Library</h2><span id="runsCount"></span></div>
+        <nav id="runs" aria-label="Previous runs"></nav>
+      </aside>
+
+      <main class="home-work">
+        <div class="import-body">
+          <p role="alert" id="connectionError" class="notice error" hidden>Unable to reach PhotoCull. Retrying…</p>
+          <p role="alert" id="actionError" class="notice error" hidden></p>
+
+          <section id="startCard" hidden>
+            <div class="import-head">
+              <div>
+                <h1 id="sourceTitle"></h1>
+                <p id="sourceSummary" aria-live="polite"></p>
+              </div>
+              <button id="someDays" class="outline" aria-expanded="false" aria-controls="dates">Only some days</button>
+            </div>
+            <div id="dates" class="date-fields" hidden>
+              <label>From<input type="date" id="dFrom"></label>
+              <label>To<input type="date" id="dTo"></label>
+            </div>
+            <div class="date-empty" id="noDates" hidden>
+              <span data-icon="images"></span><p id="dateHint"></p>
+            </div>
+            <div class="sample-strip" id="cardPhotos" hidden></div>
+            <div class="select-fields" id="modelRow" hidden>
+              <label>AI model<select id="modelSel"></select><span data-icon="chevron-down"></span></label>
+              <label id="effortRow">Reasoning<select id="effortSel"></select><span data-icon="chevron-down"></span></label>
+            </div>
+            <p class="model-advice" id="modelNote" hidden></p>
+            <p class="notice warn" id="limitWarn" hidden>
+              <span data-icon="clock"></span>
+              <span>This selection exceeds the remaining 5-hour allowance. Culling will pause at the limit. Continue here after the reset.</span>
+            </p>
+            <div class="start-row">
+              <span id="startNote"></span>
+              <button class="end-review" id="startBtn" disabled><span id="startLabel">Start culling</span><span data-icon="arrow-right"></span></button>
+            </div>
+          </section>
+
+          <section id="contCard" hidden>
+            <div class="import-head"><div><h1>Continue culling</h1><p id="contName"></p></div></div>
+            <div class="sample-strip" id="contPhotos" hidden></div>
+            <div class="resume-line">
+              <p>The photos are already copied. Continue from the last completed step.</p>
+              <button class="end-review" id="contBtn">Continue<span data-icon="arrow-right"></span></button>
+            </div>
+          </section>
+
+          <section id="noCard" class="source-empty" hidden>
+            <span data-icon="camera"></span>
+            <h1>Insert the SD card</h1>
+            <p id="noCardMsg"></p>
+          </section>
+
+          <section id="jobCard" hidden>
+            <div class="import-head">
+              <div>
+                <h1 id="jobTitle" role="status">Culling</h1>
+                <p id="jobRun"></p>
+              </div>
+              <button class="outline" id="stopBtn">Stop</button>
+            </div>
+            <div class="sample-strip" id="jobPhotos" hidden></div>
+            <div class="job-track">
+              <progress max="100" id="progressBar" aria-label="Culling progress"></progress>
+              <span id="percent"></span>
+            </div>
+            <ol class="steps" id="steps"></ol>
+            <p id="jobMsg" class="notice" role="status" hidden></p>
+            <div class="job-actions" id="jobActions" hidden>
+              <button class="outline" id="closeJob">Back</button>
+              <button class="end-review" id="againBtn">Continue<span data-icon="arrow-right"></span></button>
+              <button class="end-review" id="reviewBtn">Review the picks<span data-icon="arrow-right"></span></button>
+            </div>
+          </section>
+
+          <section id="planCard" class="plans" aria-label="Usage" hidden>
+            <div><h2>ChatGPT plan</h2><div id="chatUsage"></div></div>
+            <div id="claudePlan" hidden>
+              <h2>Claude plan</h2><div id="claudeUsage"></div>
+              <p class="model-advice" id="cAsOf"></p>
+            </div>
+          </section>
+        </div>
+      </main>
+    </div>
+  </div>
+</div>
+<script type="module" src="/static/js/home/main.js"></script>
+</body>
+</html>
